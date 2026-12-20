@@ -24,6 +24,16 @@ class RpcClient:
     async def append_entries(self, peer_url: str, payload: dict) -> dict | None:
         return await self._post(f"{peer_url}/raft/append_entries", payload)
 
+    async def forward(self, method: str, url: str, *, timeout: float, params: dict | None = None, json: dict | None = None) -> tuple[int, object] | None:
+        """Переслать клиентский запрос лидеру. (HTTP-статус, JSON-тело) или None, если ответа нет."""
+        try:
+            async with self._session.request(method, url, params=params, json=json,
+                                             timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
+                return resp.status, await resp.json()
+        except Exception as e:
+            log.warning("Forward %s %s failed: %s", method, url, e)
+            return None
+
     async def _post(self, url: str, payload: dict) -> dict | None:
         try:
             async with self._session.post(url, json=payload) as resp:

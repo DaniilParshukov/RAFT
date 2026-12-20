@@ -5,7 +5,7 @@ from typing import Any, Optional
 @dataclass(frozen=True)
 class LogEntry:
     term: int
-    command: Any  # любое JSON-значение; None — служебная no-op запись лидера
+    command: Any  # любое JSON-значение; None служебная no-op запись лидера
 
     def to_dict(self) -> dict:
         return {"term": self.term, "command": self.command}
@@ -16,8 +16,6 @@ class LogEntry:
 
 
 class RaftLog:
-    """Журнал Raft. Индексы с 1, как в статье; индекс 0 — «пустой» префикс с термом 0."""
-
     def __init__(self) -> None:
         self._entries: list[LogEntry] = []
 
@@ -56,15 +54,11 @@ class RaftLog:
         return self._entries[start:end]
 
     def matches(self, prev_index: int, prev_term: int) -> bool:
-        """Проверка согласованности AppendEntries (§5.3, шаг 2)."""
+        """Проверка согласованности AppendEntries"""
         return self.term_at(prev_index) == prev_term
 
     def merge(self, prev_index: int, entries: list[LogEntry]) -> bool:
-        """Вливает записи лидера после prev_index (§5.3, шаги 3–4).
-
-        Хвост обрезается только при конфликте термов — повторный или запоздавший
-        AppendEntries не должен стирать уже принятые записи. Возвращает True, если обрезали.
-        """
+        """Вливает записи лидера после prev_index"""
         truncated = False
         for offset, entry in enumerate(entries):
             index = prev_index + 1 + offset
@@ -86,7 +80,7 @@ class RaftLog:
         return index
 
     def candidate_is_up_to_date(self, last_index: int, last_term: int) -> bool:
-        """Лог кандидата не отстаёт от нашего (§5.4.1)."""
+        """Лог кандидата не отстаёт от нашего."""
         if last_term != self.last_term:
             return last_term > self.last_term
         return last_index >= self.last_index

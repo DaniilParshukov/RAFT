@@ -19,7 +19,7 @@ class NotLeaderError(Exception):
 
 
 class RaftNode:
-    def __init__(self, config: Config):
+    def __init__(self, config: Config, state_machine: Any = None):
         self.config = config
         self.id = config.node_id
 
@@ -34,10 +34,14 @@ class RaftNode:
         self.votes_received: set[str] = set()
         self.commit_index: int = 0
         self.last_applied: int = 0
+        # Машина состояний: объект с apply(command)
+        self.state_machine = state_machine
 
         # --- Volatile state лидера (пересоздаётся на каждое лидерство) ---
         self.next_index: dict[str, int] = {}
         self.match_index: dict[str, int] = {}
+        # Для ReadIndex: время отправки (loop.time()) последнего AppendEntries, на который пир ответил в нашем терме, т.е. признал нас лидером
+        self._peer_ack: dict[str, float] = {}
 
         # --- Таймеры ---
         # Одна задача на всё время жизни ноды; сброс таймера лишь сдвигает дедлайн
@@ -47,8 +51,8 @@ class RaftNode:
         self._replication_tasks: dict[str, asyncio.Task] = {}
         self._replication_wakeup: dict[str, asyncio.Event] = {}
 
-        # Срабатывает (и заменяется новым) при каждом росте commit_index или обрезке лога
-        self._commit_changed = asyncio.Event()
+        # Срабатывает (и заменяется новым) при росте commit_index, обрезке лога, подтверждении лидерства пиром и уходе из лидеров
+        self._state_changed = asyncio.Event()
 
         self._lock = asyncio.Lock()
 
@@ -93,17 +97,10 @@ class RaftNode:
         )
 
     def _reset_election_timer(self) -> None:
-        """O(1): только переносит дедлайн, задачу не трогает."""
         loop = asyncio.get_running_loop()
         self._election_deadline = loop.time() + self._random_election_timeout()
 
     async def _election_timer_task(self) -> None:
-        """Спит до дедлайна; если за это время дедлайн сдвинули — досыпает до нового.
-
-        Сон не бывает длиннее election_timeout_max (дедлайн всегда ставится не дальше
-        now + max), поэтому таймер срабатывает в интервале [min, max] после последнего
-        сброса, даже если новый дедлайн оказался раньше того, до которого уже спим.
-        """
         loop = asyncio.get_running_loop()
         while True:
             delay = self._election_deadline - loop.time()
@@ -112,14 +109,13 @@ class RaftNode:
                 continue
 
             if self.role == Role.LEADER:
-                # Лидеру выборы не нужны — просто взводим таймер заново
                 self._reset_election_timer()
                 continue
 
             try:
                 await self._start_election()
             except Exception:
-                # Не даём упасть единственной задаче таймера — иначе нода больше никогда не начнёт выборы
+                # Не даём упасть единственной задаче таймера, иначе нода больше никогда не начнёт выборы
                 log.exception("Node %s: election failed", self.id)
                 self._reset_election_timer()
 
@@ -133,7 +129,7 @@ class RaftNode:
             self.votes_received = {self.id}
             self.leader_id = None
             term = self.current_term
-            # Если голосов не хватит — по этому дедлайну начнём следующие выборы
+            # Если голосов не хватит - по этому дедлайну начнём следующие выборы
             self._reset_election_timer()
             payload = {
                 "term": term,
@@ -189,18 +185,19 @@ class RaftNode:
         self.leader_id = self.id
         self.next_index = {pid: self.log.last_index + 1 for pid in self.config.peers}
         self.match_index = {pid: 0 for pid in self.config.peers}
+        self._peer_ack = {}
 
-        # No-op в начале терма (§8): записи прошлых термов коммитятся только
+        # No-op в начале терма: записи прошлых термов коммитятся только
         # вместе с записью текущего терма, иначе они могут висеть незакоммиченными
         self.log.append(LogEntry(term=term, command=None))
         log.info("Node %s became LEADER, term=%d, log=%d", self.id, term, self.log.last_index)
 
         self._advance_commit_locked()  # кластер из одной ноды коммитит сразу
 
-        # Таймер выборов не отменяем: у лидера он срабатывает вхолостую (см. _election_timer_task)
+        # Таймер выборов не отменяем: у лидера он срабатывает вхолостую
         for peer_id, url in self.config.peers.items():
             wakeup = asyncio.Event()
-            wakeup.set()  # первый AppendEntries — сразу, чтобы фолловеры узнали о лидере
+            wakeup.set()  # первый AppendEntries - сразу, чтобы фолловеры узнали о лидере
             self._replication_wakeup[peer_id] = wakeup
             self._replication_tasks[peer_id] = asyncio.create_task(
                 self._replication_task(peer_id, url, term, wakeup))
@@ -227,16 +224,16 @@ class RaftNode:
         self._replication_wakeup.clear()
         self.next_index.clear()
         self.match_index.clear()
+        self._peer_ack.clear()
+        self._notify_waiters()  # ждущие ReadIndex должны узнать, что мы больше не лидер
 
     # ---------- Репликация (лидер) ----------
 
-    async def _replication_task(self, peer_id: str, peer_url: str, term: int,
-                                wakeup: asyncio.Event) -> None:
+    async def _replication_task(self, peer_id: str, peer_url: str, term: int, wakeup: asyncio.Event) -> None:
         """Шлёт пиру AppendEntries, пока мы лидер этого терма.
-
-        Если пир отстаёт — следующий запрос уходит сразу, иначе ждём новую запись
-        (wakeup) или heartbeat_interval, смотря что наступит раньше.
+        Если пир отстаёт - следующий запрос уходит сразу, иначе ждём новую запись (wakeup) или heartbeat_interval, смотря что наступит раньше.
         """
+        loop = asyncio.get_running_loop()
         while True:
             async with self._lock:
                 if self.role != Role.LEADER or self.current_term != term:
@@ -246,10 +243,12 @@ class RaftNode:
 
             behind = False
             try:
+                sent_at = loop.time()  # строго до отправки — пир обработает запрос не раньше
                 resp = await self.rpc_client.append_entries(peer_url, payload)
                 if resp is not None:
                     async with self._lock:
-                        behind = await self._handle_append_response_locked(peer_id, term, payload, resp)
+                        behind = await self._handle_append_response_locked(
+                            peer_id, term, payload, resp, sent_at)
             except Exception:
                 log.exception("Node %s: replication to %s failed", self.id, peer_id)
 
@@ -269,9 +268,9 @@ class RaftNode:
             "leader_commit": self.commit_index,
         }
 
-    async def _handle_append_response_locked(self, peer_id: str, term: int,
-                                             payload: dict, resp: dict) -> bool:
-        """Обрабатывает ответ на AppendEntries. True — пир отстаёт, слать ещё сразу."""
+    async def _handle_append_response_locked(self, peer_id: str, term: int, payload: dict,
+                                             resp: dict, sent_at: float = 0.0) -> bool:
+        """Обрабатывает ответ на AppendEntries. True пир отстаёт, слать ещё сразу."""
         if self.role != Role.LEADER or self.current_term != term:
             return False
 
@@ -279,6 +278,10 @@ class RaftNode:
         if remote_term > self.current_term:
             await self._become_follower_locked(remote_term, None)
             return False
+
+        # Любой ответ в нашем терме (даже отказ по логу) значит, что пир признаёт нас лидером
+        self._peer_ack[peer_id] = max(self._peer_ack.get(peer_id, 0.0), sent_at)
+        self._notify_waiters()
 
         prev_index = payload["prev_log_index"]
         if resp.get("success"):
@@ -289,12 +292,11 @@ class RaftNode:
             self._advance_commit_locked()
             return self.next_index[peer_id] <= self.log.last_index
 
-        # Лог пира не совпал на prev_index — откатываем next_index, пользуясь подсказкой пира.
-        # Запросы к пиру идут строго по одному, так что этот отказ — ответ на последний запрос.
+        # Лог пира не совпал на prev_index - откатываем next_index, пользуясь подсказкой пира.
+        # Запросы к пиру идут строго по одному, так что этот отказ это ответ на последний запрос.
         # prev_index >= 1 (с prev_index = 0 отказа не бывает), значит next_index строго убывает.
         new_next = max(1, min(resp.get("conflict_index", prev_index), prev_index))
         if new_next <= self.match_index[peer_id]:
-            # Пир потерял подтверждённые записи — возможно при рестарте без персистентности
             log.warning("Node %s: peer %s lost entries after #%d, resending",
                         self.id, peer_id, new_next - 1)
             self.match_index[peer_id] = new_next - 1
@@ -302,7 +304,6 @@ class RaftNode:
         return True
 
     def _advance_commit_locked(self) -> None:
-        """Коммитит максимальный N, реплицированный на большинство, если log[N] из текущего терма (§5.4.2)."""
         if self.role != Role.LEADER:
             return
         for n in range(self.log.last_index, self.commit_index, -1):
@@ -320,13 +321,20 @@ class RaftNode:
         while self.last_applied < self.commit_index:
             self.last_applied += 1
             entry = self.log.get(self.last_applied)
-            if entry.command is not None:
-                log.info("Node %s applied #%d (term %d): %r",
-                         self.id, self.last_applied, entry.term, entry.command)
-        self._notify_commit_waiters()
+            if entry.command is None:
+                continue  # no-op лидера
+            if self.state_machine is not None:
+                try:
+                    self.state_machine.apply(entry.command)
+                except Exception:
+                    # Применение детерминировано: та же ошибка будет на всех нодах, состояние не разойдётся
+                    log.exception("Node %s failed to apply #%d: %r", self.id, self.last_applied, entry.command)
+                    continue
+            log.info("Node %s applied #%d (term %d): %r", self.id, self.last_applied, entry.term, entry.command)
+        self._notify_waiters()
 
-    def _notify_commit_waiters(self) -> None:
-        changed, self._commit_changed = self._commit_changed, asyncio.Event()
+    def _notify_waiters(self) -> None:
+        changed, self._state_changed = self._state_changed, asyncio.Event()
         changed.set()
 
     # ---------- Обработка RPC ----------
@@ -356,11 +364,11 @@ class RaftNode:
                      self.id, candidate_id, term, self.voted_for, up_to_date)
         return result
 
+
     async def handle_append_entries(self, term: int, leader_id: str,
                                     prev_log_index: int = 0, prev_log_term: int = 0,
                                     entries: Optional[list[dict]] = None,
                                     leader_commit: int = 0) -> dict:
-        """Значения по умолчанию — пустой heartbeat от начала лога."""
         async with self._lock:
             if term < self.current_term:
                 return {"term": self.current_term, "success": False}
@@ -383,7 +391,7 @@ class RaftNode:
             new_entries = [LogEntry.from_dict(e) for e in entries or ()]
             if self.log.merge(prev_log_index, new_entries):
                 log.info("Node %s truncated conflicting log suffix after #%d", self.id, prev_log_index)
-                self._notify_commit_waiters()  # ждущие клиенты должны узнать, что запись затёрта
+                self._notify_waiters()  # ждущие клиенты должны узнать, что запись затёрта
 
             if leader_commit > self.commit_index:
                 # Коммитим не дальше того, что точно совпадает с логом лидера
@@ -408,22 +416,63 @@ class RaftNode:
             index = self.log.append(LogEntry(term=term, command=command))
             for wakeup in self._replication_wakeup.values():
                 wakeup.set()
-            self._advance_commit_locked()  # кластер из одной ноды
+            self._advance_commit_locked()
         return index, term
 
     async def wait_for_commit(self, index: int, term: int, timeout: float) -> bool:
-        """True — запись (index, term) закоммичена; False — затёрта другим лидером.
+        """True запись (index, term) закоммичена; False затёрта другим лидером.
 
-        TimeoutError — за timeout не решилось (запись может закоммититься позже).
+        TimeoutError за timeout не решилось (запись может закоммититься позже).
         """
         async with asyncio.timeout(timeout):
             while True:
-                changed = self._commit_changed  # берём до проверки, чтобы не пропустить сигнал
+                changed = self._state_changed
                 if self.log.term_at(index) != term:
                     return False
                 if self.commit_index >= index:
                     return True
                 await changed.wait()
+
+    async def read_barrier(self, timeout: float) -> int:
+        """ReadIndex: после возврата машина состояний лидера не отстаёт ни от одной
+        записи, закоммиченной до вызова, чтение из неё линеаризуемо.
+
+        1. Ждём коммита записи текущего терма (no-op): до этого commit_index лидера может
+           не включать записи, закоммиченные прошлыми лидерами.
+        2. Подтверждаем, что мы всё ещё лидер: большинство пиров ответило в нашем терме
+           на AppendEntries, отправленный уже после начала чтения.
+        Возвращает read index. NotLeaderError не лидер (или перестали им быть);
+        TimeoutError не уложились в timeout (например, нет кворума).
+        """
+        loop = asyncio.get_running_loop()
+        async with asyncio.timeout(timeout):
+            async with self._lock:
+                if self.role != Role.LEADER:
+                    raise NotLeaderError(self.leader_id)
+                term = self.current_term
+                started = loop.time()
+                for wakeup in self._replication_wakeup.values():
+                    wakeup.set()  # heartbeat прямо сейчас, не дожидаясь интервала
+
+            read_index: Optional[int] = None
+            while True:
+                changed = self._state_changed
+                if self.role != Role.LEADER or self.current_term != term:
+                    raise NotLeaderError(self.leader_id)
+                if read_index is None and self.log.term_at(self.commit_index) == term:
+                    read_index = self.commit_index
+                if read_index is not None and self._leadership_confirmed_since(started):
+                    # Применение идёт синхронно с ростом commit_index, так что last_applied >= read_index
+                    return read_index
+                await changed.wait()
+
+    def _leadership_confirmed_since(self, started: float) -> bool:
+        acks = 1 + sum(1 for sent_at in self._peer_ack.values() if sent_at >= started)
+        return acks >= self.quorum
+
+    def user_commands(self) -> list[Any]:
+        """Клиентские команды из лога (без no-op лидера) в порядке индексов, включая незакоммиченные."""
+        return [e.command for e in self.log.entries_from(1) if e.command is not None]
 
     def log_view(self) -> dict:
         return {

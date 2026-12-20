@@ -17,10 +17,10 @@ class Config:
 
     # Сколько записей лидер шлёт пиру в одном AppendEntries
     max_entries_per_rpc: int = 64
-    # Сколько POST /log ждёт коммита записи, прежде чем ответить 504
+    # Сколько клиентский запрос ждёт коммита записи (или подтверждения лидерства при чтении), прежде чем ответить 504
     commit_timeout: float = 2.0
 
-    # Порт клиентского REST API (status/log); по умолчанию port + 1000
+    # Порт клиентского REST API (query/log/status); по умолчанию port + 1000
     api_port: Optional[int] = None
 
     def __post_init__(self) -> None:

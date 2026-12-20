@@ -168,76 +168,120 @@ async def test_client_api_status_over_http(cluster_of):
             assert body["role"] == ("leader" if node_id == leader.id else "follower")
 
 
-# ---------- Репликация через клиентский REST API ----------
+# ---------- Key-value через клиентский REST API ----------
 
 def api_url(cluster: Cluster, node_id: str, path: str) -> str:
     return f"http://127.0.0.1:{cluster.api_ports[node_id]}{path}"
 
 
-async def test_append_via_rest_is_replicated_to_all(cluster_of):
+async def put(session, cluster, node_id, key, value) -> dict:
+    async with session.post(api_url(cluster, node_id, "/query"), json={"key": key, "value": value}) as resp:
+        assert resp.status == 200, await resp.text()
+        return await resp.json()
+
+
+async def get(session, cluster, node_id, key):
+    async with session.get(api_url(cluster, node_id, "/query"), params={"key": key}) as resp:
+        assert resp.status == 200, await resp.text()
+        body = await resp.json()
+    assert body["key"] == key
+    return body["value"]
+
+
+async def get_log(session, cluster, node_id) -> list:
+    async with session.get(api_url(cluster, node_id, "/log")) as resp:
+        assert resp.status == 200
+        return await resp.json()
+
+
+async def test_kv_write_is_replicated_and_readable_everywhere(cluster_of):
     cluster = await cluster_of(3)
     leader = await cluster.wait_for_leader()
+    writes = [("a", 1), ("b", "text"), ("c", [1, {"x": None}]), ("a", {"nested": 2.5}), ("b", None)]
 
     async with aiohttp.ClientSession() as session:
-        for i in range(5):
-            async with session.post(api_url(cluster, leader.id, "/log"),
-                                    json={"command": {"set": "x", "value": i}}) as resp:
-                assert resp.status == 200
-                body = await resp.json()
-            assert body["committed"] is True
+        for key, value in writes:
+            body = await put(session, cluster, leader.id, key, value)
             assert body["term"] == leader.current_term
 
-        def all_committed() -> bool:
-            return all(n.commit_index == body["index"] for n in cluster.nodes())
-        await wait_until(all_committed)
-
-        views = []
+        # Чтение с любой ноды линеаризуемо: фолловеры пересылают его лидеру
         for node_id in cluster.ids:
-            async with session.get(api_url(cluster, node_id, "/log")) as resp:
-                views.append(await resp.json())
+            assert await get(session, cluster, node_id, "a") == {"nested": 2.5}
+            assert await get(session, cluster, node_id, "b") is None
+            assert await get(session, cluster, node_id, "c") == [1, {"x": None}]
+            assert await get(session, cluster, node_id, "missing") is None
 
-    assert all(v == views[0] for v in views)
-    log = views[0]
-    assert log["commit_index"] == log["last_applied"] == body["index"]
-    assert [e["command"] for e in log["entries"] if e["command"] is not None] == [
-        {"set": "x", "value": i} for i in range(5)]
-    assert all(e["committed"] for e in log["entries"])
+        def all_applied() -> bool:
+            return all(n.last_applied == body["index"] for n in cluster.nodes())
+        await wait_until(all_applied)
+
+        expected = [{"key": k, "value": v} for k, v in writes]
+        for node_id in cluster.ids:
+            assert await get_log(session, cluster, node_id) == expected
+            assert cluster.servers[node_id].store.snapshot() == {
+                "a": {"nested": 2.5}, "b": None, "c": [1, {"x": None}]}
 
 
-async def test_append_via_rest_on_follower_points_to_leader(cluster_of):
+async def test_kv_write_via_follower_is_forwarded(cluster_of):
     cluster = await cluster_of(3)
     leader = await cluster.wait_for_leader()
     follower = next(n for n in cluster.nodes() if n is not leader)
 
     async with aiohttp.ClientSession() as session:
-        async with session.post(api_url(cluster, follower.id, "/log"), json={"command": "x"}) as resp:
-            assert resp.status == 421
-            assert await resp.json() == {"error": "not_leader", "leader_id": leader.id}
+        body = await put(session, cluster, follower.id, "k", "v")
+
+        assert body["term"] == leader.current_term
+        assert leader.state_machine.get("k") == "v"  # ответ пришёл после коммита на лидере
+        assert await get(session, cluster, follower.id, "k") == "v"
 
 
-async def test_committed_entries_survive_leader_failure(cluster_of):
+async def test_kv_validation_error(cluster_of):
+    cluster = await cluster_of(1)
+    await cluster.wait_for_leader()
+
+    async with aiohttp.ClientSession() as session:
+        async with session.post(api_url(cluster, "node1", "/query"), json={"key": "k"}) as resp:
+            assert resp.status == 422
+            assert (await resp.json())["detail"][0]["loc"] == ["body", "value"]
+        async with session.get(api_url(cluster, "node1", "/query")) as resp:
+            assert resp.status == 422
+
+
+async def test_kv_without_quorum_times_out(cluster_of):
+    cluster = await cluster_of(3)
+    leader = await cluster.wait_for_leader()
+    for node_id in [n.id for n in cluster.nodes() if n is not leader]:
+        await cluster.kill(node_id)
+
+    async with aiohttp.ClientSession() as session:
+        async with session.post(api_url(cluster, leader.id, "/query"), json={"key": "k", "value": 1}) as resp:
+            assert resp.status == 504
+        async with session.get(api_url(cluster, leader.id, "/query"), params={"key": "k"}) as resp:
+            assert resp.status == 504
+
+
+async def test_committed_writes_survive_leader_failure(cluster_of):
     cluster = await cluster_of(3)
     old = await cluster.wait_for_leader()
 
     async with aiohttp.ClientSession() as session:
-        async with session.post(api_url(cluster, old.id, "/log"), json={"command": "before"}) as resp:
-            assert resp.status == 200
+        await put(session, cluster, old.id, "k", "before")
 
         await cluster.kill(old.id)
         new = await cluster.wait_for_leader()
+        survivor = next(n for n in cluster.nodes() if n is not new)
 
-        async with session.post(api_url(cluster, new.id, "/log"), json={"command": "after"}) as resp:
-            assert resp.status == 200
+        assert await get(session, cluster, survivor.id, "k") == "before"
+        await put(session, cluster, survivor.id, "k2", "after")
 
         await cluster.start(old.id)  # вернулся с пустым логом — лидер дошлёт всё
         await cluster.wait_for_leader()
         leader = cluster.leaders()[0]
 
         def caught_up() -> bool:
-            return all(n.commit_index == leader.log.last_index for n in cluster.nodes())
+            return all(n.last_applied == leader.log.last_index for n in cluster.nodes())
         await wait_until(caught_up)
 
-        async with session.get(api_url(cluster, old.id, "/log")) as resp:
-            log = await resp.json()
-
-    assert [e["command"] for e in log["entries"] if e["command"] is not None] == ["before", "after"]
+        assert await get_log(session, cluster, old.id) == [
+            {"key": "k", "value": "before"}, {"key": "k2", "value": "after"}]
+        assert cluster.servers[old.id].store.snapshot() == {"k": "before", "k2": "after"}
