@@ -1,30 +1,48 @@
-"""Клиентский REST API ноды: key-value хранилище поверх Raft (см. client_openapi.json).
+"""Клиентский REST API ноды по контракту openapi_lock.json: KV, CAS и аренды поверх Raft.
 
-- POST /query {"key", "value"} — запись; ответ после коммита в большинстве.
-- GET /query?key=... — линеаризуемое чтение (ReadIndex на лидере).
-- GET /log — пользовательские команды из raft-лога этой ноды (без no-op).
-- GET /status, GET /health, GET /debug/log — служебное.
+- POST /query {"key", "value"} — безусловная запись.
+- GET /query?key=... — чтение (ReadIndex на лидере); отсутствующий ключ -> 404 not_found.
+- POST /cas {"key", "expected", "new"} — сравнение с заменой; 404 not_found, 412 mismatch.
+- POST /lock {"key", "owner_id", "ttl"} — захват свободной аренды или продление своей;
+  412 lease_held / owner_retired.
+- POST /release {"key", "owner_id"} — освобождение своей аренды; 412 owner_retired / lease_changed.
+- GET /log — пользовательские записи (POST /query) из raft-лога этой ноды, без no-op.
+- GET /status, GET /health, GET /debug/log, GET /debug/leases — служебное.
 
-Запрос на /query можно слать на любую ноду: фолловер пересылает его лидеру на RPC-порт
-(маршрут FORWARDED_QUERY_PATH) и возвращает ответ лидера как есть. Ошибки:
-422 — тело/параметры не прошли валидацию (формат FastAPI); 503 — лидер неизвестен или
-недоступен, либо запись затёрта сменой лидера; 504 — не дождались коммита/кворума;
-421 — пересланный запрос пришёл не на лидера (лидер сменился по дороге).
+200 на POST означает, что операция закоммичена и применена: {"leader_log_index": N}.
+Общие ошибки: 422 — валидация (формат FastAPI); 409 entry_lost — запись затёрта сменой
+лидера, операция не выполнена; 503 leader_unknown — запрос не принят (лидер неизвестен,
+недоступен для чтения или сменился по дороге), 503 leader_not_ready — новый лидер ещё не
+применил записи прошлых термов, 503 apply_timeout — исход неизвестен.
+
+Запрос можно слать на любую ноду: фолловер пересылает его лидеру на RPC-порт (тот же путь
+с префиксом FORWARD_PREFIX) и отдаёт ответ лидера как есть.
 """
 import json
-from typing import Any
+import math
+from typing import Any, Callable, Optional
 
 from aiohttp import web
 
-from .kv import is_put_command, make_put_command
+from . import kv
 from .node import NotLeaderError
 
-FORWARDED_QUERY_PATH = "/raft/client/query"
+FORWARD_PREFIX = "/raft/client"
+MAX_TTL = 86400.0
+
+# Отказы машины состояний -> HTTP-статус
+_RESULT_STATUS = {
+    kv.NOT_FOUND: 404,
+    kv.MISMATCH: 412,
+    kv.LEASE_HELD: 412,
+    kv.OWNER_RETIRED: 412,
+    kv.LEASE_CHANGED: 412,
+}
 
 
 def build_client_app(node) -> web.Application:
     app = web.Application()
-    query = _QueryHandlers(node, forward=True)
+    _add_command_routes(app, node, prefix="", forward=True)
 
     async def status(request: web.Request) -> web.Response:
         return web.json_response(node.status())
@@ -35,34 +53,49 @@ def build_client_app(node) -> web.Application:
     async def get_log(request: web.Request) -> web.Response:
         return web.json_response([
             {"key": c["key"], "value": c["value"]}
-            for c in node.user_commands() if is_put_command(c)
+            for c in node.user_commands() if kv.is_put_command(c)
         ])
 
     async def debug_log(request: web.Request) -> web.Response:
         return web.json_response(node.log_view())
 
-    app.router.add_get("/query", query.get)
-    app.router.add_post("/query", query.post)
+    async def debug_leases(request: web.Request) -> web.Response:
+        return web.json_response(node.state_machine.leases_view())
+
     app.router.add_get("/log", get_log)
     app.router.add_get("/status", status)
     app.router.add_get("/health", health)
     app.router.add_get("/debug/log", debug_log)
+    app.router.add_get("/debug/leases", debug_leases)
     return app
 
 
 def add_forwarded_routes(app: web.Application, node) -> None:
     """Маршруты для запросов, пересланных фолловером. Дальше не пересылаются - без циклов."""
-    query = _QueryHandlers(node, forward=False)
-    app.router.add_get(FORWARDED_QUERY_PATH, query.get)
-    app.router.add_post(FORWARDED_QUERY_PATH, query.post)
+    _add_command_routes(app, node, prefix=FORWARD_PREFIX, forward=False)
 
 
-class _QueryHandlers:
+def _add_command_routes(app: web.Application, node, prefix: str, forward: bool) -> None:
+    h = _Handlers(node, forward)
+    app.router.add_get(f"{prefix}/query", h.get_query)
+    app.router.add_post(f"{prefix}/query", h.post_query)
+    app.router.add_post(f"{prefix}/cas", h.cas)
+    app.router.add_post(f"{prefix}/lock", h.lock)
+    app.router.add_post(f"{prefix}/release", h.release)
+
+
+class _Handlers:
     def __init__(self, node, forward: bool):
         self.node = node
         self.forward = forward
 
-    async def get(self, request: web.Request) -> web.Response:
+    @property
+    def timeout(self) -> float:
+        return self.node.config.commit_timeout
+
+    # ---------- KV ----------
+
+    async def get_query(self, request: web.Request) -> web.Response:
         key = request.query.get("key")
         if key is None:
             return _validation_error(["query", "key"], "missing", "Field required", None)
@@ -71,70 +104,168 @@ class _QueryHandlers:
                                      "String should have at least 1 character", key,
                                      ctx={"min_length": 1})
         try:
-            await self.node.read_barrier(self.node.config.commit_timeout)
+            await self.node.read_barrier(self.timeout)
         except NotLeaderError as e:
-            return await self._not_leader(e, "GET", params={"key": key})
+            return await self._not_leader(e, request, params={"key": key})
         except TimeoutError:
-            return _error(504, "read_timeout")
-        return web.json_response({"key": key, "value": self.node.state_machine.get(key)})
+            # Не смогли подтвердить лидерство у большинства - лидер нам по факту неизвестен
+            return _error(503, "leader_unknown")
+        found, value = self.node.state_machine.lookup(key)
+        if not found:
+            return _error(404, kv.NOT_FOUND)
+        return web.json_response({"key": key, "value": value})
 
-    async def post(self, request: web.Request) -> web.Response:
-        try:
-            body = await request.json()
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            return _validation_error(["body"], "json_invalid", "JSON decode error", None)
-        error = _validate_put_body(body)
+    async def post_query(self, request: web.Request) -> web.Response:
+        body, error = await _read_body(request, PUT_FIELDS)
         if error is not None:
             return error
+        return await self._submit(request, body, [kv.make_put_command(body["key"], body["value"])])
 
-        key, value = body["key"], body["value"]
+    async def cas(self, request: web.Request) -> web.Response:
+        body, error = await _read_body(request, CAS_FIELDS)
+        if error is not None:
+            return error
+        command = kv.make_cas_command(body["key"], body["expected"], body["new"])
+        return await self._submit(request, body, [command])
+
+    # ---------- Аренды ----------
+
+    async def lock(self, request: web.Request) -> web.Response:
+        return await self._lease_command(request, LOCK_FIELDS, lambda store, b: kv.make_lock_command(
+            b["key"], b["owner_id"], float(b["ttl"])))
+
+    async def release(self, request: web.Request) -> web.Response:
+        # gen - версия аренды, которую видит лидер: освобождение не сработает, если её успели продлить
+        return await self._lease_command(request, RELEASE_FIELDS, lambda store, b: kv.make_release_command(
+            b["key"], b["owner_id"], store.lease_gen(b["key"], b["owner_id"])))
+
+    async def _lease_command(self, request: web.Request, fields: dict,
+                             make_command: Callable[[Any, dict], dict]) -> web.Response:
+        body, error = await _read_body(request, fields)
+        if error is not None:
+            return error
         try:
-            index, term = await self.node.append_command(make_put_command(key, value))
+            # Об истечении аренд лидер судит по своей машине состояний - она должна быть актуальна
+            await self.node.wait_leader_ready(self.timeout)
         except NotLeaderError as e:
-            return await self._not_leader(e, "POST", json={"key": key, "value": value})
-
-        entry = {"index": index, "term": term}
-        try:
-            committed = await self.node.wait_for_commit(index, term, self.node.config.commit_timeout)
+            return await self._not_leader(e, request, json=body)
         except TimeoutError:
-            return _error(504, "commit_timeout", **entry)
-        if not committed:
-            return _error(503, "entry_lost", **entry)
-        return web.json_response({"key": key, "value": value, **entry})
+            return _error(503, "leader_not_ready")
 
-    async def _not_leader(self, e: NotLeaderError, method: str, **request_kwargs) -> web.Response:
-        leader_url = self.node.config.peers.get(e.leader_id) if e.leader_id else None
+        store = self.node.state_machine
+        commands = []
+        expired_gen = store.expired_lease_gen(body["key"])
+        if expired_gen is not None:
+            # Аренда истекла по нашим часам: сначала фиксируем это в логе, потом сама команда
+            commands.append(kv.make_expire_command(body["key"], expired_gen))
+        commands.append(make_command(store, body))
+        return await self._submit(request, body, commands)
+
+    # ---------- Общее ----------
+
+    async def _submit(self, request: web.Request, body: dict, commands: list[dict]) -> web.Response:
+        """Дописывает команды в лог, ждёт коммита последней и отвечает по результату её применения."""
+        try:
+            for command in commands[:-1]:
+                await self.node.append_command(command)
+            index, term = await self.node.append_command(commands[-1], track_result=True)
+        except NotLeaderError as e:
+            return await self._not_leader(e, request, json=body)
+
+        try:
+            committed = await self.node.wait_for_commit(index, term, self.timeout)
+        except TimeoutError:
+            return _error(503, "apply_timeout")  # запись может закоммититься позже
+        finally:
+            result = self.node.take_result(index)
+        if not committed:
+            return _error(409, "entry_lost")
+
+        if not isinstance(result, dict):
+            return _error(500, "apply_failed")
+        if "error" in result:
+            return _error(_RESULT_STATUS.get(result["error"], 500), result["error"])
+        return web.json_response({"leader_log_index": index})
+
+    async def _not_leader(self, e: NotLeaderError, request: web.Request, **request_kwargs) -> web.Response:
         if not self.forward:
-            return _error(421, "not_leader", leader_id=e.leader_id)
+            return _error(503, "leader_unknown")  # лидер сменился по дороге, запрос не принят
+        leader_url = self.node.config.peers.get(e.leader_id) if e.leader_id else None
         if leader_url is None:
-            return _error(503, "no_leader")
+            return _error(503, "leader_unknown")
 
         result = await self.node.rpc_client.forward(
-            method, f"{leader_url}{FORWARDED_QUERY_PATH}",
-            # Запас сверх ожидания на лидере, чтобы получить его 504, а не свой обрыв
-            timeout=self.node.config.commit_timeout + 1.0,
+            request.method, f"{leader_url}{FORWARD_PREFIX}{request.path}",
+            # Запас сверх ожидания на лидере, чтобы получить его ответ, а не свой обрыв
+            timeout=2 * self.timeout + 1.0,
             **request_kwargs,
         )
         if result is None:
-            return _error(503, "leader_unavailable", leader_id=e.leader_id)
-        status, body = result
-        return web.json_response(body, status=status)
+            # Для записи не знаем, дошла ли она до лидера, поэтому исход неизвестен
+            return _error(503, "leader_unknown" if request.method == "GET" else "apply_timeout")
+        status, response_body = result
+        return web.json_response(response_body, status=status)
 
 
-def _validate_put_body(body: Any) -> web.Response | None:
-    """Проверка HashtablePostInput: {"key": str, "value": любой JSON}."""
-    if not isinstance(body, dict):
-        return _validation_error(["body"], "model_attributes_type",
-                                 "Input should be a valid dictionary or object to extract fields from", body)
-    errors = []
-    for field in ("key", "value"):
-        if field not in body:
-            errors.append(_error_item(["body", field], "missing", "Field required", body))
-    if "key" in body and not isinstance(body["key"], str):
-        errors.append(_error_item(["body", "key"], "string_type", "Input should be a valid string", body["key"]))
-    if errors:
-        return web.json_response({"detail": errors}, status=422)
+# ---------- Валидация (ошибки в формате FastAPI/pydantic) ----------
+
+Check = Callable[[Any], Optional[tuple]]
+
+
+def _any(value: Any) -> Optional[tuple]:
     return None
+
+
+def _string(min_length: int = 0) -> Check:
+    def check(value: Any) -> Optional[tuple]:
+        if not isinstance(value, str):
+            return "string_type", "Input should be a valid string", None
+        if len(value) < min_length:
+            return ("string_too_short", f"String should have at least {min_length} character",
+                    {"min_length": min_length})
+        return None
+    return check
+
+
+def _ttl(value: Any) -> Optional[tuple]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "float_type", "Input should be a valid number", None
+    if not math.isfinite(value):
+        return "finite_number", "Input should be a finite number", None
+    if value <= 0:
+        return "greater_than", "Input should be greater than 0", {"gt": 0.0}
+    if value > MAX_TTL:
+        return "less_than_equal", f"Input should be less than or equal to {MAX_TTL:g}", {"le": MAX_TTL}
+    return None
+
+
+PUT_FIELDS = {"key": _string(), "value": _any}
+CAS_FIELDS = {"key": _string(), "expected": _any, "new": _any}
+LOCK_FIELDS = {"key": _string(1), "owner_id": _string(1), "ttl": _ttl}
+RELEASE_FIELDS = {"key": _string(1), "owner_id": _string(1)}
+
+
+async def _read_body(request: web.Request, fields: dict[str, Check]) -> tuple[Any, Optional[web.Response]]:
+    try:
+        body = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None, _validation_error(["body"], "json_invalid", "JSON decode error", None)
+    if not isinstance(body, dict):
+        return None, _validation_error(["body"], "model_attributes_type",
+                                       "Input should be a valid dictionary or object to extract fields from",
+                                       body)
+    errors = []
+    for name, check in fields.items():
+        if name not in body:
+            errors.append(_error_item(["body", name], "missing", "Field required", body))
+            continue
+        problem = check(body[name])
+        if problem is not None:
+            type_, msg, ctx = problem
+            errors.append(_error_item(["body", name], type_, msg, body[name], ctx))
+    if errors:
+        return None, web.json_response({"detail": errors}, status=422)
+    return body, None
 
 
 def _error_item(loc: list, type_: str, msg: str, input_: Any, ctx: dict | None = None) -> dict:
@@ -148,5 +279,5 @@ def _validation_error(loc: list, type_: str, msg: str, input_: Any, ctx: dict | 
     return web.json_response({"detail": [_error_item(loc, type_, msg, input_, ctx)]}, status=422)
 
 
-def _error(status: int, error: str, **extra) -> web.Response:
-    return web.json_response({"error": error, **extra}, status=status)
+def _error(status: int, error: str) -> web.Response:
+    return web.json_response({"error": error}, status=status)

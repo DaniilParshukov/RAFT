@@ -180,12 +180,24 @@ async def put(session, cluster, node_id, key, value) -> dict:
         return await resp.json()
 
 
+MISSING = object()
+
+
 async def get(session, cluster, node_id, key):
+    """Значение ключа или MISSING, если ключа нет (404)."""
     async with session.get(api_url(cluster, node_id, "/query"), params={"key": key}) as resp:
+        if resp.status == 404:
+            assert await resp.json() == {"error": "not_found"}
+            return MISSING
         assert resp.status == 200, await resp.text()
         body = await resp.json()
     assert body["key"] == key
     return body["value"]
+
+
+async def post(session, cluster, node_id, path, body) -> tuple[int, dict]:
+    async with session.post(api_url(cluster, node_id, path), json=body) as resp:
+        return resp.status, await resp.json()
 
 
 async def get_log(session, cluster, node_id) -> list:
@@ -202,17 +214,17 @@ async def test_kv_write_is_replicated_and_readable_everywhere(cluster_of):
     async with aiohttp.ClientSession() as session:
         for key, value in writes:
             body = await put(session, cluster, leader.id, key, value)
-            assert body["term"] == leader.current_term
+            assert body == {"leader_log_index": leader.log.last_index}
 
         # Чтение с любой ноды линеаризуемо: фолловеры пересылают его лидеру
         for node_id in cluster.ids:
             assert await get(session, cluster, node_id, "a") == {"nested": 2.5}
             assert await get(session, cluster, node_id, "b") is None
             assert await get(session, cluster, node_id, "c") == [1, {"x": None}]
-            assert await get(session, cluster, node_id, "missing") is None
+            assert await get(session, cluster, node_id, "missing") is MISSING
 
         def all_applied() -> bool:
-            return all(n.last_applied == body["index"] for n in cluster.nodes())
+            return all(n.last_applied == body["leader_log_index"] for n in cluster.nodes())
         await wait_until(all_applied)
 
         expected = [{"key": k, "value": v} for k, v in writes]
@@ -230,7 +242,7 @@ async def test_kv_write_via_follower_is_forwarded(cluster_of):
     async with aiohttp.ClientSession() as session:
         body = await put(session, cluster, follower.id, "k", "v")
 
-        assert body["term"] == leader.current_term
+        assert leader.log.get(body["leader_log_index"]).command == {"key": "k", "value": "v"}
         assert leader.state_machine.get("k") == "v"  # ответ пришёл после коммита на лидере
         assert await get(session, cluster, follower.id, "k") == "v"
 
@@ -254,10 +266,11 @@ async def test_kv_without_quorum_times_out(cluster_of):
         await cluster.kill(node_id)
 
     async with aiohttp.ClientSession() as session:
-        async with session.post(api_url(cluster, leader.id, "/query"), json={"key": "k", "value": 1}) as resp:
-            assert resp.status == 504
+        assert await post(session, cluster, leader.id, "/query", {"key": "k", "value": 1}) == (
+            503, {"error": "apply_timeout"})
         async with session.get(api_url(cluster, leader.id, "/query"), params={"key": "k"}) as resp:
-            assert resp.status == 504
+            assert resp.status == 503
+            assert await resp.json() == {"error": "leader_unknown"}
 
 
 async def test_committed_writes_survive_leader_failure(cluster_of):
@@ -285,3 +298,108 @@ async def test_committed_writes_survive_leader_failure(cluster_of):
         assert await get_log(session, cluster, old.id) == [
             {"key": "k", "value": "before"}, {"key": "k2", "value": "after"}]
         assert cluster.servers[old.id].store.snapshot() == {"k": "before", "k2": "after"}
+
+
+# ---------- CAS и аренды через REST API ----------
+
+async def test_cas_over_http(cluster_of):
+    cluster = await cluster_of(3)
+    leader = await cluster.wait_for_leader()
+    follower = next(n for n in cluster.nodes() if n is not leader)
+
+    async with aiohttp.ClientSession() as session:
+        assert await post(session, cluster, follower.id, "/cas", {"key": "c", "expected": 0, "new": 1}) == (
+            404, {"error": "not_found"})
+        await put(session, cluster, leader.id, "c", {"v": [1, 2]})
+
+        status, _ = await post(session, cluster, follower.id, "/cas",
+                               {"key": "c", "expected": {"v": [2, 1]}, "new": "x"})
+        assert status == 412
+        status, body = await post(session, cluster, follower.id, "/cas",
+                                  {"key": "c", "expected": {"v": [1, 2]}, "new": "x"})
+        assert status == 200 and body["leader_log_index"] > 0
+        assert await get(session, cluster, follower.id, "c") == "x"
+
+
+async def test_concurrent_cas_exactly_one_wins(cluster_of):
+    cluster = await cluster_of(3)
+    await cluster.wait_for_leader()
+
+    async with aiohttp.ClientSession() as session:
+        await put(session, cluster, "node1", "counter", 0)
+        results = await asyncio.gather(*(
+            post(session, cluster, node_id, "/cas", {"key": "counter", "expected": 0, "new": node_id})
+            for node_id in cluster.ids))
+
+        assert sorted(status for status, _ in results) == [200, 412, 412]
+        winner = cluster.ids[[status for status, _ in results].index(200)]
+        assert await get(session, cluster, "node2", "counter") == winner
+
+
+async def test_lock_lifecycle_over_http(cluster_of):
+    cluster = await cluster_of(3)
+    leader = await cluster.wait_for_leader()
+    follower = next(n for n in cluster.nodes() if n is not leader)
+
+    async with aiohttp.ClientSession() as session:
+        alice = {"key": "my-lock", "owner_id": "alice-1", "ttl": 5}
+        bob = {"key": "my-lock", "owner_id": "bob-1", "ttl": 5}
+
+        assert (await post(session, cluster, follower.id, "/lock", alice))[0] == 200
+        assert await post(session, cluster, leader.id, "/lock", bob) == (412, {"error": "lease_held"})
+        assert (await post(session, cluster, follower.id, "/lock", alice))[0] == 200  # продление
+        # Пространства имён независимы: ключ KV с тем же именем не занят арендой
+        assert await get(session, cluster, leader.id, "my-lock") is MISSING
+
+        assert (await post(session, cluster, leader.id, "/release", alice))[0] == 200
+        assert await post(session, cluster, leader.id, "/release", alice) == (412, {"error": "owner_retired"})
+        assert await post(session, cluster, leader.id, "/lock", alice) == (412, {"error": "owner_retired"})
+        assert (await post(session, cluster, follower.id, "/lock", bob))[0] == 200
+
+
+async def test_lease_expires_and_owner_is_retired(cluster_of):
+    cluster = await cluster_of(3)
+    leader = await cluster.wait_for_leader()
+
+    async with aiohttp.ClientSession() as session:
+        assert (await post(session, cluster, leader.id, "/lock",
+                           {"key": "l", "owner_id": "a", "ttl": 0.3}))[0] == 200
+        assert (await post(session, cluster, leader.id, "/lock",
+                           {"key": "l", "owner_id": "b", "ttl": 5}))[0] == 412
+
+        await asyncio.sleep(0.4)
+
+        assert (await post(session, cluster, leader.id, "/lock",
+                           {"key": "l", "owner_id": "b", "ttl": 5}))[0] == 200
+        assert await post(session, cluster, leader.id, "/lock",
+                          {"key": "l", "owner_id": "a", "ttl": 5}) == (412, {"error": "owner_retired"})
+
+
+async def test_lease_survives_leader_failure(cluster_of):
+    """Новый лидер не отдаёт действующую аренду другому владельцу раньше срока."""
+    cluster = await cluster_of(3)
+    old = await cluster.wait_for_leader()
+
+    async with aiohttp.ClientSession() as session:
+        loop = asyncio.get_running_loop()
+        sent_at = loop.time()
+        status, _ = await post(session, cluster, old.id, "/lock", {"key": "l", "owner_id": "a", "ttl": 1.5})
+        assert status == 200
+
+        await cluster.kill(old.id)
+        new = await cluster.wait_for_leader()
+        survivor = next(n for n in cluster.nodes() if n is not new)
+
+        # Пока по часам клиента аренда действует, захватить её нельзя ни через какую ноду
+        while loop.time() < sent_at + 1.5:
+            assert await post(session, cluster, survivor.id, "/lock",
+                              {"key": "l", "owner_id": "b", "ttl": 5}) == (412, {"error": "lease_held"})
+            await asyncio.sleep(0.1)
+
+        async def acquired() -> bool:
+            status, _ = await post(session, cluster, survivor.id, "/lock", {"key": "l", "owner_id": "b", "ttl": 5})
+            return status == 200
+        deadline = loop.time() + 3.0
+        while not await acquired():
+            assert loop.time() < deadline, "аренда так и не освободилась"
+            await asyncio.sleep(0.1)

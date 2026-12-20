@@ -9,6 +9,9 @@ from .state import Role
 
 log = logging.getLogger(__name__)
 
+# Результат применения записи, которую ждёт клиент, ещё не готов
+_PENDING = object()
+
 
 class NotLeaderError(Exception):
     """Клиентская запись пришла не на лидера."""
@@ -53,6 +56,9 @@ class RaftNode:
 
         # Срабатывает (и заменяется новым) при росте commit_index, обрезке лога, подтверждении лидерства пиром и уходе из лидеров
         self._state_changed = asyncio.Event()
+
+        # Результаты apply() для записей, которые ждут клиенты этой ноды: index -> результат
+        self._results: dict[int, Any] = {}
 
         self._lock = asyncio.Lock()
 
@@ -323,13 +329,15 @@ class RaftNode:
             entry = self.log.get(self.last_applied)
             if entry.command is None:
                 continue  # no-op лидера
+            result = None
             if self.state_machine is not None:
                 try:
-                    self.state_machine.apply(entry.command)
+                    result = self.state_machine.apply(entry.command)
                 except Exception:
                     # Применение детерминировано: та же ошибка будет на всех нодах, состояние не разойдётся
                     log.exception("Node %s failed to apply #%d: %r", self.id, self.last_applied, entry.command)
-                    continue
+            if self.last_applied in self._results:
+                self._results[self.last_applied] = result  # клиент, ждущий запись, заберёт ответ
             log.info("Node %s applied #%d (term %d): %r", self.id, self.last_applied, entry.term, entry.command)
         self._notify_waiters()
 
@@ -407,13 +415,18 @@ class RaftNode:
 
     # ---------- Клиентский API ----------
 
-    async def append_command(self, command: Any) -> tuple[int, int]:
-        """Дописывает команду в лог лидера. Возвращает (index, term); NotLeaderError на не-лидере."""
+    async def append_command(self, command: Any, track_result: bool = False) -> tuple[int, int]:
+        """Дописывает команду в лог лидера. Возвращает (index, term); NotLeaderError на не-лидере.
+
+        track_result: сохранить результат apply() этой записи, забрать его - take_result(index).
+        """
         async with self._lock:
             if self.role != Role.LEADER:
                 raise NotLeaderError(self.leader_id)
             term = self.current_term
             index = self.log.append(LogEntry(term=term, command=command))
+            if track_result:
+                self._results[index] = _PENDING
             for wakeup in self._replication_wakeup.values():
                 wakeup.set()
             self._advance_commit_locked()
@@ -431,6 +444,30 @@ class RaftNode:
                     return False
                 if self.commit_index >= index:
                     return True
+                await changed.wait()
+
+    def take_result(self, index: int) -> Any:
+        """Забирает результат apply() записи, поставленной с track_result; None - если не применена.
+
+        Вызывать обязательно (и после таймаута), иначе результат так и останется в памяти.
+        Результат относится к нашей записи, только если wait_for_commit вернул True.
+        """
+        result = self._results.pop(index, None)
+        return None if result is _PENDING else result
+
+    async def wait_leader_ready(self, timeout: float) -> None:
+        """Ждёт, пока лидер закоммитит запись своего терма (no-op): после этого его машина
+        состояний применила всё, что закоммитили прошлые лидеры.
+
+        NotLeaderError - не лидер (или перестали им быть); TimeoutError - не дождались.
+        """
+        async with asyncio.timeout(timeout):
+            while True:
+                changed = self._state_changed
+                if self.role != Role.LEADER:
+                    raise NotLeaderError(self.leader_id)
+                if self.log.term_at(self.commit_index) == self.current_term:
+                    return
                 await changed.wait()
 
     async def read_barrier(self, timeout: float) -> int:

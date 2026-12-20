@@ -6,8 +6,8 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from raft.client_api import FORWARDED_QUERY_PATH, add_forwarded_routes, build_client_app
-from raft.kv import KeyValueStore
+from raft.client_api import FORWARD_PREFIX, add_forwarded_routes, build_client_app
+from raft.kv import KeyValueStore, make_lock_command
 from raft.node import NotLeaderError
 from raft.rpc_client import RpcClient
 from raft.rpc_server import build_rpc_app
@@ -36,7 +36,10 @@ class StubNode:
         self.leader_id = "n2"
         self.commit_result = True  # True / False / TimeoutError
         self.read_result = None    # None — успех; TimeoutError — нет кворума
-        self.state_machine = KeyValueStore()
+        self.ready_result = None   # wait_leader_ready: None — готов; TimeoutError — нет
+        self.apply_result = {"ok": True}
+        self.clock = 100.0
+        self.state_machine = KeyValueStore(clock=lambda: self.clock)
         self.rpc_client = StubForwarder()
 
     async def handle_request_vote(self, **kwargs):
@@ -47,11 +50,21 @@ class StubNode:
         self.calls.append(("append", kwargs))
         return {"term": kwargs["term"], "success": True}
 
-    async def append_command(self, command):
+    async def append_command(self, command, track_result=False):
         if not self.leader:
             raise NotLeaderError(self.leader_id)
         self.calls.append(("command", command))
         return 7, 3
+
+    def take_result(self, index):
+        self.calls.append(("take_result", index))
+        return self.apply_result
+
+    async def wait_leader_ready(self, timeout):
+        if not self.leader:
+            raise NotLeaderError(self.leader_id)
+        if self.ready_result is TimeoutError:
+            raise TimeoutError
 
     async def wait_for_commit(self, index, term, timeout):
         self.calls.append(("wait", index, term, timeout))
@@ -173,8 +186,9 @@ async def test_post_query_waits_for_commit(client_for):
     resp = await client.post("/query", json={"key": "x", "value": {"a": 1}})
 
     assert resp.status == 200
-    assert await resp.json() == {"key": "x", "value": {"a": 1}, "index": 7, "term": 3}
-    assert node.calls == [("command", {"key": "x", "value": {"a": 1}}), ("wait", 7, 3, 1.0)]
+    assert await resp.json() == {"leader_log_index": 7}
+    assert node.calls == [("command", {"key": "x", "value": {"a": 1}}), ("wait", 7, 3, 1.0),
+                          ("take_result", 7)]
 
 
 @pytest.mark.parametrize("value", ["s", 1.5, [1, "a"], {"n": {"m": None}}, None])
@@ -189,8 +203,8 @@ async def test_post_query_accepts_any_json_value(client_for, value):
 
 
 @pytest.mark.parametrize("result, status, error", [
-    (TimeoutError, 504, "commit_timeout"),
-    (False, 503, "entry_lost"),
+    (TimeoutError, 503, "apply_timeout"),
+    (False, 409, "entry_lost"),
 ])
 async def test_post_query_not_committed(client_for, result, status, error):
     node = StubNode()
@@ -200,7 +214,8 @@ async def test_post_query_not_committed(client_for, result, status, error):
     resp = await client.post("/query", json={"key": "x", "value": 1})
 
     assert resp.status == status
-    assert await resp.json() == {"error": error, "index": 7, "term": 3}
+    assert await resp.json() == {"error": error}
+    assert node.calls[-1] == ("take_result", 7)  # результат забран и после неудачи
 
 
 @pytest.mark.parametrize("kwargs, loc, type_", [
@@ -234,12 +249,24 @@ async def test_get_query_reads_after_barrier(client_for):
     assert node.calls == [("read_barrier", 1.0)]
 
 
-async def test_get_query_missing_key_returns_null(client_for):
+async def test_get_query_missing_key_is_404(client_for):
     client = await client_for(build_client_app(StubNode()))
 
     resp = await client.get("/query", params={"key": "nope"})
 
-    assert await resp.json() == {"key": "nope", "value": None}
+    assert resp.status == 404
+    assert await resp.json() == {"error": "not_found"}
+
+
+async def test_get_query_stored_null_is_200(client_for):
+    node = StubNode()
+    node.state_machine.apply({"key": "x", "value": None})
+    client = await client_for(build_client_app(node))
+
+    resp = await client.get("/query", params={"key": "x"})
+
+    assert resp.status == 200
+    assert await resp.json() == {"key": "x", "value": None}
 
 
 async def test_get_query_without_quorum(client_for):
@@ -249,8 +276,8 @@ async def test_get_query_without_quorum(client_for):
 
     resp = await client.get("/query", params={"key": "x"})
 
-    assert resp.status == 504
-    assert await resp.json() == {"error": "read_timeout"}
+    assert resp.status == 503
+    assert await resp.json() == {"error": "leader_unknown"}
 
 
 @pytest.mark.parametrize("query, type_", [("", "missing"), ("?key=", "string_too_short")])
@@ -271,45 +298,66 @@ async def test_get_query_validation(client_for, query, type_):
 async def test_follower_forwards_post_to_leader(client_for):
     node = StubNode()
     node.leader = False
-    node.rpc_client.result = (200, {"key": "x", "value": 1, "index": 9, "term": 4})
+    node.rpc_client.result = (200, {"leader_log_index": 9})
     client = await client_for(build_client_app(node))
 
     resp = await client.post("/query", json={"key": "x", "value": 1})
 
     assert resp.status == 200
-    assert await resp.json() == {"key": "x", "value": 1, "index": 9, "term": 4}
+    assert await resp.json() == {"leader_log_index": 9}
     assert node.rpc_client.calls == [
-        ("POST", f"http://n2-rpc{FORWARDED_QUERY_PATH}", None, {"key": "x", "value": 1})]
+        ("POST", f"http://n2-rpc{FORWARD_PREFIX}/query", None, {"key": "x", "value": 1})]
+
+
+@pytest.mark.parametrize("path, body", [
+    ("/cas", {"key": "x", "expected": 1, "new": 2}),
+    ("/lock", {"key": "l", "owner_id": "a", "ttl": 5}),
+    ("/release", {"key": "l", "owner_id": "a"}),
+])
+async def test_follower_forwards_cas_and_lease_commands(client_for, path, body):
+    node = StubNode()
+    node.leader = False
+    node.rpc_client.result = (412, {"error": "mismatch"})
+    client = await client_for(build_client_app(node))
+
+    resp = await client.post(path, json=body)
+
+    assert resp.status == 412
+    assert node.rpc_client.calls == [("POST", f"http://n2-rpc{FORWARD_PREFIX}{path}", None, body)]
 
 
 async def test_follower_forwards_get_and_passes_status_through(client_for):
     node = StubNode()
     node.leader = False
-    node.rpc_client.result = (504, {"error": "read_timeout"})
+    node.rpc_client.result = (404, {"error": "not_found"})
     client = await client_for(build_client_app(node))
 
     resp = await client.get("/query", params={"key": "x"})
 
-    assert resp.status == 504
-    assert await resp.json() == {"error": "read_timeout"}
-    assert node.rpc_client.calls == [("GET", f"http://n2-rpc{FORWARDED_QUERY_PATH}", {"key": "x"}, None)]
+    assert resp.status == 404
+    assert await resp.json() == {"error": "not_found"}
+    assert node.rpc_client.calls == [("GET", f"http://n2-rpc{FORWARD_PREFIX}/query", {"key": "x"}, None)]
 
 
-@pytest.mark.parametrize("leader_id, forward_result, status, body", [
-    (None, None, 503, {"error": "no_leader"}),
-    ("n2", None, 503, {"error": "leader_unavailable", "leader_id": "n2"}),
+@pytest.mark.parametrize("method, leader_id, error", [
+    ("POST", None, "leader_unknown"),
+    ("POST", "n2", "apply_timeout"),  # лидер не ответил: дошла ли запись - неизвестно
+    ("GET", "n2", "leader_unknown"),
 ])
-async def test_follower_cannot_forward(client_for, leader_id, forward_result, status, body):
+async def test_follower_cannot_forward(client_for, method, leader_id, error):
     node = StubNode()
     node.leader = False
     node.leader_id = leader_id
-    node.rpc_client.result = forward_result
+    node.rpc_client.result = None
     client = await client_for(build_client_app(node))
 
-    resp = await client.post("/query", json={"key": "x", "value": 1})
+    if method == "POST":
+        resp = await client.post("/query", json={"key": "x", "value": 1})
+    else:
+        resp = await client.get("/query", params={"key": "x"})
 
-    assert resp.status == status
-    assert await resp.json() == body
+    assert resp.status == 503
+    assert await resp.json() == {"error": error}
 
 
 async def test_forwarded_request_is_not_forwarded_again(client_for):
@@ -319,10 +367,10 @@ async def test_forwarded_request_is_not_forwarded_again(client_for):
     add_forwarded_routes(app, node)
     client = await client_for(app)
 
-    resp = await client.post(FORWARDED_QUERY_PATH, json={"key": "x", "value": 1})
+    resp = await client.post(f"{FORWARD_PREFIX}/query", json={"key": "x", "value": 1})
 
-    assert resp.status == 421
-    assert await resp.json() == {"error": "not_leader", "leader_id": "n2"}
+    assert resp.status == 503
+    assert await resp.json() == {"error": "leader_unknown"}
     assert node.rpc_client.calls == []
 
 
@@ -333,9 +381,128 @@ async def test_forwarded_route_serves_on_leader(client_for):
     add_forwarded_routes(app, node)
     client = await client_for(app)
 
-    resp = await client.get(FORWARDED_QUERY_PATH, params={"key": "x"})
+    resp = await client.get(f"{FORWARD_PREFIX}/query", params={"key": "x"})
 
     assert await resp.json() == {"key": "x", "value": "v"}
+
+
+# ---------- CAS и аренды ----------
+
+@pytest.mark.parametrize("apply_result, status, body", [
+    ({"ok": True}, 200, {"leader_log_index": 7}),
+    ({"error": "not_found"}, 404, {"error": "not_found"}),
+    ({"error": "mismatch"}, 412, {"error": "mismatch"}),
+])
+async def test_cas_maps_apply_result(client_for, apply_result, status, body):
+    node = StubNode()
+    node.apply_result = apply_result
+    client = await client_for(build_client_app(node))
+
+    resp = await client.post("/cas", json={"key": "x", "expected": [1], "new": None})
+
+    assert resp.status == status
+    assert await resp.json() == body
+    assert node.calls[0] == ("command", {"op": "cas", "key": "x", "expected": [1], "new": None})
+
+
+@pytest.mark.parametrize("body, loc, type_", [
+    ({"key": "x", "new": 1}, ["body", "expected"], "missing"),
+    ({"key": "x", "expected": 1}, ["body", "new"], "missing"),
+    ({"key": 1, "expected": 1, "new": 2}, ["body", "key"], "string_type"),
+])
+async def test_cas_validation(client_for, body, loc, type_):
+    node = StubNode()
+    client = await client_for(build_client_app(node))
+
+    resp = await client.post("/cas", json=body)
+
+    assert resp.status == 422
+    assert [(d["loc"], d["type"]) for d in (await resp.json())["detail"]] == [(loc, type_)]
+    assert node.calls == []
+
+
+@pytest.mark.parametrize("path, body, loc, type_", [
+    ("/lock", {"key": "", "owner_id": "a", "ttl": 1}, ["body", "key"], "string_too_short"),
+    ("/lock", {"key": "l", "owner_id": "", "ttl": 1}, ["body", "owner_id"], "string_too_short"),
+    ("/lock", {"key": "l", "owner_id": "a"}, ["body", "ttl"], "missing"),
+    ("/lock", {"key": "l", "owner_id": "a", "ttl": "5"}, ["body", "ttl"], "float_type"),
+    ("/lock", {"key": "l", "owner_id": "a", "ttl": True}, ["body", "ttl"], "float_type"),
+    ("/lock", {"key": "l", "owner_id": "a", "ttl": 0}, ["body", "ttl"], "greater_than"),
+    ("/lock", {"key": "l", "owner_id": "a", "ttl": 86400.5}, ["body", "ttl"], "less_than_equal"),
+    ("/release", {"key": "l"}, ["body", "owner_id"], "missing"),
+    ("/release", {"key": 5, "owner_id": "a"}, ["body", "key"], "string_type"),
+])
+async def test_lease_validation(client_for, path, body, loc, type_):
+    node = StubNode()
+    client = await client_for(build_client_app(node))
+
+    resp = await client.post(path, json=body)
+
+    assert resp.status == 422
+    assert [(d["loc"], d["type"]) for d in (await resp.json())["detail"]] == [(loc, type_)]
+    assert node.calls == []
+
+
+async def test_lock_max_ttl_is_allowed(client_for):
+    node = StubNode()
+    client = await client_for(build_client_app(node))
+
+    resp = await client.post("/lock", json={"key": "l", "owner_id": "a", "ttl": 86400})
+
+    assert resp.status == 200
+    assert node.calls[0] == ("command", make_lock_command("l", "a", 86400.0))
+
+
+@pytest.mark.parametrize("error", ["lease_held", "owner_retired"])
+async def test_lock_conflict_is_412(client_for, error):
+    node = StubNode()
+    node.apply_result = {"error": error}
+    client = await client_for(build_client_app(node))
+
+    resp = await client.post("/lock", json={"key": "l", "owner_id": "b", "ttl": 1})
+
+    assert resp.status == 412
+    assert await resp.json() == {"error": error}
+
+
+async def test_lock_expires_lease_by_leader_clock_first(client_for):
+    node = StubNode()
+    node.state_machine.apply(make_lock_command("l", "a", 10))
+    client = await client_for(build_client_app(node))
+
+    await client.post("/lock", json={"key": "l", "owner_id": "b", "ttl": 1})
+    assert [c for c in node.calls if c[0] == "command"] == [
+        ("command", make_lock_command("l", "b", 1.0))]  # аренда a ещё действует
+
+    node.calls.clear()
+    node.clock += 10
+    await client.post("/lock", json={"key": "l", "owner_id": "b", "ttl": 1})
+    assert [c for c in node.calls if c[0] == "command"] == [
+        ("command", {"op": "expire", "key": "l", "gen": 1}),
+        ("command", make_lock_command("l", "b", 1.0))]
+
+
+async def test_release_carries_lease_version(client_for):
+    node = StubNode()
+    node.state_machine.apply(make_lock_command("l", "a", 10))
+    client = await client_for(build_client_app(node))
+
+    resp = await client.post("/release", json={"key": "l", "owner_id": "a"})
+
+    assert resp.status == 200
+    assert node.calls[0] == ("command", {"op": "release", "key": "l", "owner_id": "a", "gen": 1})
+
+
+async def test_lease_command_when_leader_not_ready(client_for):
+    node = StubNode()
+    node.ready_result = TimeoutError
+    client = await client_for(build_client_app(node))
+
+    resp = await client.post("/lock", json={"key": "l", "owner_id": "a", "ttl": 1})
+
+    assert resp.status == 503
+    assert await resp.json() == {"error": "leader_not_ready"}
+    assert node.calls == []
 
 
 # ---------- RpcClient ----------
