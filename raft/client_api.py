@@ -18,16 +18,18 @@
 Запрос можно слать на любую ноду: фолловер пересылает его лидеру на RPC-порт (тот же путь
 с префиксом FORWARD_PREFIX) и отдаёт ответ лидера как есть.
 """
+import ipaddress
 import json
 import math
 from typing import Any, Callable, Optional
 
 from aiohttp import web
+from yarl import URL
 
 from . import kv
 from .node import NotLeaderError
 
-FORWARD_PREFIX = "/raft/client"
+# FORWARD_PREFIX = "/raft/client"  # пересылка лидеру не используется: отвечаем 307
 MAX_TTL = 86400.0
 
 # Отказы машины состояний -> HTTP-статус
@@ -42,7 +44,7 @@ _RESULT_STATUS = {
 
 def build_client_app(node) -> web.Application:
     app = web.Application()
-    _add_command_routes(app, node, prefix="", forward=True)
+    _add_command_routes(app, node)
 
     async def status(request: web.Request) -> web.Response:
         return web.json_response(node.status())
@@ -70,13 +72,15 @@ def build_client_app(node) -> web.Application:
     return app
 
 
-def add_forwarded_routes(app: web.Application, node) -> None:
-    """Маршруты для запросов, пересланных фолловером. Дальше не пересылаются - без циклов."""
-    _add_command_routes(app, node, prefix=FORWARD_PREFIX, forward=False)
+# Пересылка лидеру не используется (отвечаем 307). Маршруты на RPC-порту лидера, куда фолловер
+# пересылал запросы; дальше они не пересылались - без циклов.
+# def add_forwarded_routes(app: web.Application, node) -> None:
+#     """Маршруты для запросов, пересланных фолловером. Дальше не пересылаются - без циклов."""
+#     _add_command_routes(app, node, prefix=FORWARD_PREFIX, forward=False)
 
 
-def _add_command_routes(app: web.Application, node, prefix: str, forward: bool) -> None:
-    h = _Handlers(node, forward)
+def _add_command_routes(app: web.Application, node, prefix: str = "") -> None:
+    h = _Handlers(node)
     app.router.add_get(f"{prefix}/query", h.get_query)
     app.router.add_post(f"{prefix}/query", h.post_query)
     app.router.add_post(f"{prefix}/cas", h.cas)
@@ -84,10 +88,46 @@ def _add_command_routes(app: web.Application, node, prefix: str, forward: bool) 
     app.router.add_post(f"{prefix}/release", h.release)
 
 
+def leader_location(config, leader_id: Optional[str], request: web.Request) -> Optional[str]:
+    """URL того же запроса (путь и query) на клиентском API лидера, None - адрес неизвестен.
+
+    Адрес API лидера: явный из config.peer_api_urls, иначе хост из PEERS и порт + 1000 (как
+    API_PORT по умолчанию). Если в PEERS loopback (все ноды на одной машине), берём хост,
+    по которому клиент пришёл к нам: 127.0.0.1 в Location увёл бы удалённого клиента к себе.
+    """
+    if leader_id is None:
+        return None
+    explicit = getattr(config, "peer_api_urls", {}).get(leader_id)
+    if explicit is not None:
+        base = URL(explicit)
+    else:
+        rpc_url = config.peers.get(leader_id)
+        if rpc_url is None:
+            return None
+        rpc = URL(rpc_url)
+        if rpc.port is None:
+            return None
+        base = rpc.with_port(rpc.port + 1000)
+        if _is_loopback(rpc.host) and request.url.host and not _is_loopback(request.url.host):
+            base = base.with_host(request.url.host)
+    # Путь и query переносим как пришли, без перекодирования
+    return f"{base.origin()}{request.raw_path}"
+
+
+def _is_loopback(host: Optional[str]) -> bool:
+    if host is None:
+        return False
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 class _Handlers:
-    def __init__(self, node, forward: bool):
+    def __init__(self, node):
         self.node = node
-        self.forward = forward
 
     @property
     def timeout(self) -> float:
@@ -106,7 +146,7 @@ class _Handlers:
         try:
             await self.node.read_barrier(self.timeout)
         except NotLeaderError as e:
-            return await self._not_leader(e, request, params={"key": key})
+            return await self._not_leader(e, request)
         except TimeoutError:
             # Не смогли подтвердить лидерство у большинства - лидер нам по факту неизвестен
             return _error(503, "leader_unknown")
@@ -148,7 +188,7 @@ class _Handlers:
             # Об истечении аренд лидер судит по своей машине состояний - она должна быть актуальна
             await self.node.wait_leader_ready(self.timeout)
         except NotLeaderError as e:
-            return await self._not_leader(e, request, json=body)
+            return await self._not_leader(e, request)
         except TimeoutError:
             return _error(503, "leader_not_ready")
 
@@ -170,7 +210,7 @@ class _Handlers:
                 await self.node.append_command(command)
             index, term = await self.node.append_command(commands[-1], track_result=True)
         except NotLeaderError as e:
-            return await self._not_leader(e, request, json=body)
+            return await self._not_leader(e, request)
 
         try:
             committed = await self.node.wait_for_commit(index, term, self.timeout)
@@ -187,24 +227,32 @@ class _Handlers:
             return _error(_RESULT_STATUS.get(result["error"], 500), result["error"])
         return web.json_response({"leader_log_index": index})
 
-    async def _not_leader(self, e: NotLeaderError, request: web.Request, **request_kwargs) -> web.Response:
-        if not self.forward:
-            return _error(503, "leader_unknown")  # лидер сменился по дороге, запрос не принят
-        leader_url = self.node.config.peers.get(e.leader_id) if e.leader_id else None
-        if leader_url is None:
+    async def _not_leader(self, e: NotLeaderError, request: web.Request) -> web.Response:
+        """Не лидер: 307 на тот же путь у лидера, запрос здесь не выполнялся."""
+        location = leader_location(self.node.config, e.leader_id, request)
+        if location is None:
             return _error(503, "leader_unknown")
+        return web.Response(status=307, headers={"Location": location})
 
-        result = await self.node.rpc_client.forward(
-            request.method, f"{leader_url}{FORWARD_PREFIX}{request.path}",
-            # Запас сверх ожидания на лидере, чтобы получить его ответ, а не свой обрыв
-            timeout=2 * self.timeout + 1.0,
-            **request_kwargs,
-        )
-        if result is None:
-            # Для записи не знаем, дошла ли она до лидера, поэтому исход неизвестен
-            return _error(503, "leader_unknown" if request.method == "GET" else "apply_timeout")
-        status, response_body = result
-        return web.json_response(response_body, status=status)
+    # Пересылка запроса лидеру вместо 307 - не используется.
+    # async def _not_leader(self, e: NotLeaderError, request: web.Request, **request_kwargs) -> web.Response:
+    #     if not self.forward:
+    #         return _error(503, "leader_unknown")  # лидер сменился по дороге, запрос не принят
+    #     leader_url = self.node.config.peers.get(e.leader_id) if e.leader_id else None
+    #     if leader_url is None:
+    #         return _error(503, "leader_unknown")
+    #
+    #     result = await self.node.rpc_client.forward(
+    #         request.method, f"{leader_url}{FORWARD_PREFIX}{request.path}",
+    #         # Запас сверх ожидания на лидере, чтобы получить его ответ, а не свой обрыв
+    #         timeout=2 * self.timeout + 1.0,
+    #         **request_kwargs,
+    #     )
+    #     if result is None:
+    #         # Для записи не знаем, дошла ли она до лидера, поэтому исход неизвестен
+    #         return _error(503, "leader_unknown" if request.method == "GET" else "apply_timeout")
+    #     status, response_body = result
+    #     return web.json_response(response_body, status=status)
 
 
 # ---------- Валидация (ошибки в формате FastAPI/pydantic) ----------

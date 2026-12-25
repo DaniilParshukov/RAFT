@@ -25,9 +25,11 @@ def test_from_env(monkeypatch):
     monkeypatch.setenv("PEERS", "node2=http://127.0.0.1:8002")
     monkeypatch.delenv("HOST", raising=False)
     monkeypatch.delenv("API_PORT", raising=False)
+    monkeypatch.delenv("PEER_API", raising=False)
 
     cfg = Config.from_env()
 
+    assert cfg.peer_api_urls == {}
     assert cfg.node_id == "node1"
     assert cfg.host == "127.0.0.1"
     assert cfg.port == 8001
@@ -41,9 +43,11 @@ def test_from_env_overrides(monkeypatch):
     monkeypatch.setenv("HOST", "0.0.0.0")
     monkeypatch.setenv("API_PORT", "7000")
     monkeypatch.delenv("PEERS", raising=False)
+    monkeypatch.setenv("PEER_API", "node2=http://10.0.0.2:9002")
 
     cfg = Config.from_env()
 
+    assert cfg.peer_api_urls == {"node2": "http://10.0.0.2:9002"}
     assert cfg.host == "0.0.0.0"
     assert cfg.api_port == 7000
     assert cfg.peers == {}

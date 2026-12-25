@@ -1,5 +1,5 @@
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 
@@ -22,6 +22,9 @@ class Config:
 
     # Порт клиентского REST API (query/log/status); по умолчанию port + 1000
     api_port: Optional[int] = None
+    # Адреса клиентского API пиров для Location в 307: {node_id: "http://host:port"}.
+    # Не задан - хост из peers и порт + 1000 (см. client_api.leader_location)
+    peer_api_urls: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.api_port is None:
@@ -41,6 +44,7 @@ class Config:
             port=port,
             peers=parse_peers(os.environ.get("PEERS", "")),
             api_port=api_port,
+            peer_api_urls=parse_peers(os.environ.get("PEER_API", "")),
         )
 
 

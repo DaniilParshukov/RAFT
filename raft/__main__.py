@@ -10,7 +10,7 @@ async def main() -> None:
         level=logging.INFO,
         format="[%(levelname)s] %(message)s", #(asctime)s
     )
-    logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
+    logging.getLogger("aiohttp.access").setLevel(logging.INFO)  # запросы клиентского API
 
     config = Config.from_env()
     server = NodeServer(config)

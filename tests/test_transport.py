@@ -6,7 +6,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from raft.client_api import FORWARD_PREFIX, add_forwarded_routes, build_client_app
+from raft.client_api import build_client_app, leader_location
 from raft.kv import KeyValueStore, make_lock_command
 from raft.node import NotLeaderError
 from raft.rpc_client import RpcClient
@@ -14,24 +14,13 @@ from raft.rpc_server import build_rpc_app
 from tests.helpers import free_ports
 
 
-class StubForwarder:
-    """Подменяет RpcClient.forward: записывает пересылки и отвечает заданным результатом."""
-
-    def __init__(self):
-        self.calls = []
-        self.result = (200, {"forwarded": True})
-
-    async def forward(self, method, url, *, timeout, params=None, json=None):
-        self.calls.append((method, url, params, json))
-        return self.result
-
-
 class StubNode:
     """Нода-заглушка: записывает вызовы, поведение клиентских методов настраивается."""
 
     def __init__(self):
         self.calls = []
-        self.config = SimpleNamespace(commit_timeout=1.0, peers={"n2": "http://n2-rpc"})
+        self.config = SimpleNamespace(commit_timeout=1.0, peers={"n2": "http://127.0.0.1:8002"},
+                                      peer_api_urls={})
         self.leader = True
         self.leader_id = "n2"
         self.commit_result = True  # True / False / TimeoutError
@@ -40,7 +29,6 @@ class StubNode:
         self.apply_result = {"ok": True}
         self.clock = 100.0
         self.state_machine = KeyValueStore(clock=lambda: self.clock)
-        self.rpc_client = StubForwarder()
 
     async def handle_request_vote(self, **kwargs):
         self.calls.append(("vote", kwargs))
@@ -293,97 +281,70 @@ async def test_get_query_validation(client_for, query, type_):
     assert node.calls == []
 
 
-# ---------- Пересылка запросов лидеру ----------
+# ---------- Не лидер: 307 на лидера ----------
 
-async def test_follower_forwards_post_to_leader(client_for):
-    node = StubNode()
-    node.leader = False
-    node.rpc_client.result = (200, {"leader_log_index": 9})
-    client = await client_for(build_client_app(node))
-
-    resp = await client.post("/query", json={"key": "x", "value": 1})
-
-    assert resp.status == 200
-    assert await resp.json() == {"leader_log_index": 9}
-    assert node.rpc_client.calls == [
-        ("POST", f"http://n2-rpc{FORWARD_PREFIX}/query", None, {"key": "x", "value": 1})]
-
-
-@pytest.mark.parametrize("path, body", [
-    ("/cas", {"key": "x", "expected": 1, "new": 2}),
-    ("/lock", {"key": "l", "owner_id": "a", "ttl": 5}),
-    ("/release", {"key": "l", "owner_id": "a"}),
+@pytest.mark.parametrize("method, path, body", [
+    ("POST", "/query", {"key": "x", "value": 1}),
+    ("POST", "/cas", {"key": "x", "expected": 1, "new": 2}),
+    ("POST", "/lock", {"key": "l", "owner_id": "a", "ttl": 5}),
+    ("POST", "/release", {"key": "l", "owner_id": "a"}),
+    ("GET", "/query?key=x", None),
 ])
-async def test_follower_forwards_cas_and_lease_commands(client_for, path, body):
+async def test_follower_redirects_to_leader(client_for, method, path, body):
     node = StubNode()
     node.leader = False
-    node.rpc_client.result = (412, {"error": "mismatch"})
     client = await client_for(build_client_app(node))
 
-    resp = await client.post(path, json=body)
+    resp = await client.request(method, path, json=body, allow_redirects=False)
 
-    assert resp.status == 412
-    assert node.rpc_client.calls == [("POST", f"http://n2-rpc{FORWARD_PREFIX}{path}", None, body)]
+    assert resp.status == 307
+    # Хост клиента сохраняется (в PEERS loopback), порт - API лидера = RPC-порт + 1000
+    location = resp.headers["Location"]
+    assert location == f"http://127.0.0.1:9002{path}"
+    assert not [c for c in node.calls if c[0] == "command"]  # здесь ничего не выполнялось
 
 
-async def test_follower_forwards_get_and_passes_status_through(client_for):
+async def test_follower_without_leader_is_unavailable(client_for):
     node = StubNode()
     node.leader = False
-    node.rpc_client.result = (404, {"error": "not_found"})
+    node.leader_id = None
     client = await client_for(build_client_app(node))
 
-    resp = await client.get("/query", params={"key": "x"})
+    for resp in [await client.post("/query", json={"key": "x", "value": 1}, allow_redirects=False),
+                 await client.get("/query", params={"key": "x"}, allow_redirects=False)]:
+        assert resp.status == 503
+        assert await resp.json() == {"error": "leader_unknown"}
 
-    assert resp.status == 404
-    assert await resp.json() == {"error": "not_found"}
-    assert node.rpc_client.calls == [("GET", f"http://n2-rpc{FORWARD_PREFIX}/query", {"key": "x"}, None)]
+
+def _request_to(url: str) -> web.Request:
+    """Запрос, пришедший по url; путь и query передаются как есть, без перекодирования."""
+    from aiohttp.test_utils import make_mocked_request
+    authority, _, path = url.removeprefix("http://").partition("/")
+    return make_mocked_request("GET", "/" + path, headers={"Host": authority})
 
 
-@pytest.mark.parametrize("method, leader_id, error", [
-    ("POST", None, "leader_unknown"),
-    ("POST", "n2", "apply_timeout"),  # лидер не ответил: дошла ли запись - неизвестно
-    ("GET", "n2", "leader_unknown"),
+@pytest.mark.parametrize("peers, api, request_url, expected", [
+    # Ноды на одной машине, клиент пришёл по внешнему адресу - он и уходит в Location
+    ({"n2": "http://127.0.0.1:8002"}, {}, "http://192.168.1.5:9001/query?key=a%3Ab",
+     "http://192.168.1.5:9002/query?key=a%3Ab"),
+    ({"n2": "http://localhost:8002"}, {}, "http://10.0.0.7:9001/lock", "http://10.0.0.7:9002/lock"),
+    # Клиент локальный - адрес из PEERS как есть
+    ({"n2": "http://127.0.0.1:8002"}, {}, "http://127.0.0.1:9001/cas", "http://127.0.0.1:9002/cas"),
+    # Пиры на других машинах - их хост
+    ({"n2": "http://10.0.0.2:8002"}, {}, "http://10.0.0.1:9001/query", "http://10.0.0.2:9002/query"),
+    # Явный адрес API пира (PEER_API) важнее вычисленного
+    ({"n2": "http://127.0.0.1:8002"}, {"n2": "http://raft2.local:7000"}, "http://10.0.0.1:9001/query",
+     "http://raft2.local:7000/query"),
+    # Лидер неизвестен или не в конфиге
+    ({"n2": "http://127.0.0.1:8002"}, {}, None, None),
+    ({}, {}, "http://127.0.0.1:9001/query", None),
 ])
-async def test_follower_cannot_forward(client_for, method, leader_id, error):
-    node = StubNode()
-    node.leader = False
-    node.leader_id = leader_id
-    node.rpc_client.result = None
-    client = await client_for(build_client_app(node))
+async def test_leader_location(peers, api, request_url, expected):
+    config = SimpleNamespace(peers=peers, peer_api_urls=api)
+    leader_id = None if request_url is None else "n2"
+    request = _request_to(request_url or "http://127.0.0.1:9001/query")
 
-    if method == "POST":
-        resp = await client.post("/query", json={"key": "x", "value": 1})
-    else:
-        resp = await client.get("/query", params={"key": "x"})
-
-    assert resp.status == 503
-    assert await resp.json() == {"error": error}
-
-
-async def test_forwarded_request_is_not_forwarded_again(client_for):
-    node = StubNode()
-    node.leader = False
-    app = web.Application()
-    add_forwarded_routes(app, node)
-    client = await client_for(app)
-
-    resp = await client.post(f"{FORWARD_PREFIX}/query", json={"key": "x", "value": 1})
-
-    assert resp.status == 503
-    assert await resp.json() == {"error": "leader_unknown"}
-    assert node.rpc_client.calls == []
-
-
-async def test_forwarded_route_serves_on_leader(client_for):
-    node = StubNode()
-    node.state_machine.apply({"key": "x", "value": "v"})
-    app = web.Application()
-    add_forwarded_routes(app, node)
-    client = await client_for(app)
-
-    resp = await client.get(f"{FORWARD_PREFIX}/query", params={"key": "x"})
-
-    assert await resp.json() == {"key": "x", "value": "v"}
+    assert leader_location(config, leader_id, request) == expected
 
 
 # ---------- CAS и аренды ----------
@@ -567,15 +528,3 @@ async def test_rpc_client_connection_refused_returns_none(rpc_client):
     (port,) = free_ports(1)  # порт свободен -> никто не слушает
 
     assert await rpc_client.request_vote(f"http://127.0.0.1:{port}", {"term": 1}) is None
-
-
-async def test_rpc_client_forward_returns_status_and_body(rpc_client, peer):
-    result = await rpc_client.forward("POST", f"{peer}/raft/append_entries", timeout=1.0, json={"k": 1})
-
-    assert result == (200, {"echo": {"k": 1}})
-
-
-async def test_rpc_client_forward_failure_returns_none(rpc_client):
-    (port,) = free_ports(1)
-
-    assert await rpc_client.forward("GET", f"http://127.0.0.1:{port}/x", timeout=0.5) is None

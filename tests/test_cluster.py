@@ -37,6 +37,9 @@ class Cluster:
             api_port=self.api_ports[node_id],
             peers={pid: f"http://127.0.0.1:{self.rpc_ports[pid]}"
                    for pid in self.ids if pid != node_id},
+            # Порты API случайные (не RPC + 1000) - для Location в 307 задаём явно
+            peer_api_urls={pid: f"http://127.0.0.1:{self.api_ports[pid]}"
+                           for pid in self.ids if pid != node_id},
             **FAST_TIMINGS,
         )
 
@@ -234,12 +237,19 @@ async def test_kv_write_is_replicated_and_readable_everywhere(cluster_of):
                 "a": {"nested": 2.5}, "b": None, "c": [1, {"x": None}]}
 
 
-async def test_kv_write_via_follower_is_forwarded(cluster_of):
+async def test_kv_write_via_follower_is_redirected(cluster_of):
     cluster = await cluster_of(3)
     leader = await cluster.wait_for_leader()
     follower = next(n for n in cluster.nodes() if n is not leader)
 
     async with aiohttp.ClientSession() as session:
+        async with session.post(api_url(cluster, follower.id, "/query"), json={"key": "k", "value": "v"},
+                                allow_redirects=False) as resp:
+            assert resp.status == 307
+            assert resp.headers["Location"] == api_url(cluster, leader.id, "/query")
+        assert follower.log.last_index == leader.log.last_index == 1  # фолловер запись не принимал
+
+        # Клиент повторяет тот же метод и тело по Location (aiohttp делает это сам)
         body = await put(session, cluster, follower.id, "k", "v")
 
         assert leader.log.get(body["leader_log_index"]).command == {"key": "k", "value": "v"}

@@ -429,7 +429,9 @@ class RaftNode:
                 self._results[index] = _PENDING
             for wakeup in self._replication_wakeup.values():
                 wakeup.set()
-            self._advance_commit_locked()
+            if not self.config.peers:
+                # Кластер из одной ноды: подтверждений ждать не от кого, коммитим сразу
+                self._advance_commit_locked()
         return index, term
 
     async def wait_for_commit(self, index: int, term: int, timeout: float) -> bool:
