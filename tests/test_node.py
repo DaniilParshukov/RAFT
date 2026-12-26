@@ -403,3 +403,21 @@ async def test_status(make_node):
         "next_index": {"n2": 1, "n3": 1},
         "match_index": {"n2": 0, "n3": 0},
     }
+
+
+async def test_denied_vote_does_not_postpone_own_election(make_node):
+    """Кандидат с отставшим логом поднимает терм, но не откладывает наши выборы."""
+    node = make_node()
+    node._reset_election_timer()
+    await node.handle_append_entries(term=1, leader_id="n2", prev_log_index=0, prev_log_term=0,
+                                     entries=[{"term": 1, "command": "x"}], leader_commit=0)
+    deadline = node._election_deadline
+
+    denied = await node.handle_request_vote(term=5, candidate_id="n3", last_log_index=0, last_log_term=0)
+    assert denied == {"term": 5, "vote_granted": False}
+    assert node._election_deadline == deadline
+
+    await asyncio.sleep(0.02)
+    granted = await node.handle_request_vote(term=6, candidate_id="n2", last_log_index=1, last_log_term=1)
+    assert granted == {"term": 6, "vote_granted": True}
+    assert node._election_deadline != deadline

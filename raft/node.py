@@ -236,7 +236,11 @@ class RaftNode:
         if was != Role.FOLLOWER:
             log.info("Node %s became FOLLOWER, term=%d, leader=%s", self.id, self.current_term, leader_id)
 
-        self._reset_election_timer()
+        # Чужой больший терм сам по себе таймер не сбрасывает (§5.2: только AppendEntries лидера или
+        # отданный голос). Иначе нода с отставшим логом, которая не может победить, своими выборами
+        # раз за разом откладывала бы выборы тех, кто может
+        if leader_id is not None or was == Role.LEADER:
+            self._reset_election_timer()
 
     def _stop_replication_locked(self) -> None:
         for task in self._replication_tasks.values():
