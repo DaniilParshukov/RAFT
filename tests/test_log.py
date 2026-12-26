@@ -101,3 +101,14 @@ def test_candidate_is_up_to_date(cand_index, cand_term, ok):
 def test_entry_roundtrip():
     entry = LogEntry(3, {"set": "x", "value": [1, 2]})
     assert LogEntry.from_dict(entry.to_dict()) == entry
+
+
+def test_entries_from_limits_bytes():
+    log = RaftLog()
+    for size in (10, 10, 100, 10):
+        log.append(LogEntry(1, "x" * size))
+
+    assert len(log.entries_from(1, max_bytes=30)) == 2
+    assert len(log.entries_from(3, max_bytes=30)) == 1  # крупная запись уходит одна, а не застревает
+    assert len(log.entries_from(1, limit=1, max_bytes=30)) == 1
+    assert len(log.entries_from(1, max_bytes=10_000)) == 4

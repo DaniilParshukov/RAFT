@@ -1,11 +1,20 @@
 from aiohttp import web
+from aiohttp.web_log import AccessLogger
 
 from .config import Config
 from .node import RaftNode
 from .rpc_client import RpcClient
-from .rpc_server import build_rpc_app
-from .client_api import build_client_app  # , add_forwarded_routes - пересылка не используется
+from .rpc_server import add_rpc_routes, build_rpc_app
+from .client_api import build_client_app
 from .kv import KeyValueStore
+
+
+class _ClientAccessLogger(AccessLogger):
+    """Не логирует межнодовые RPC: heartbeat'ы забили бы лог."""
+
+    def log(self, request, response, time) -> None:
+        if not request.path.startswith("/raft/"):
+            super().log(request, response, time)
 
 
 class NodeServer:
@@ -15,7 +24,8 @@ class NodeServer:
         self.config = config
         self.store = KeyValueStore()
         self.node = RaftNode(config, state_machine=self.store)
-        self.rpc_client = RpcClient(timeout=config.rpc_timeout)
+        self.rpc_client = RpcClient(timeout=config.rpc_timeout,
+                                    connection_lifetime=config.rpc_connection_lifetime)
         self.node.rpc_client = self.rpc_client
         self._runners: list[web.AppRunner] = []
 
@@ -23,13 +33,14 @@ class NodeServer:
         await self.rpc_client.start()
 
         # Сервера поднимаем до старта таймеров, чтобы нода сразу могла отвечать
-        # RPC-сервер (межнодовые вызовы) на основном порту
-        rpc_app = build_rpc_app(self.node)
-        # Маршруты для пересылки клиентских запросов лидеру не используются: фолловер отвечает 307
-        # add_forwarded_routes(rpc_app, self.node)
-        await self._serve(rpc_app, self.config.port, access_log=False)
-        # Клиентский REST API (query, log, status) на отдельном порту
-        await self._serve(build_client_app(self.node), self.config.api_port)
+        client_app = build_client_app(self.node)
+        if self.config.api_port == self.config.port:
+            # Один порт на всё: межнодовые RPC (/raft/*) и клиентский REST API в одном приложении
+            add_rpc_routes(client_app, self.node)
+        else:
+            # RPC-сервер (межнодовые вызовы) на основном порту, клиентский API - на отдельном
+            await self._serve(build_rpc_app(self.node), self.config.port)
+        await self._serve(client_app, self.config.api_port)
 
         await self.node.start()
 
@@ -41,10 +52,9 @@ class NodeServer:
         await self.node.stop()
         await self.rpc_client.stop()
 
-    async def _serve(self, app: web.Application, port: int, access_log: bool = True) -> None:
-        # Межнодовые RPC не логируем: heartbeat'ы забили бы лог
-        kwargs = {"access_log_format": '%a "%r" %s %Tfs'} if access_log else {"access_log": None}
-        runner = web.AppRunner(app, **kwargs)
+    async def _serve(self, app: web.Application, port: int) -> None:
+        runner = web.AppRunner(app, access_log_class=_ClientAccessLogger,
+                               access_log_format='%a "%r" %s %Tfs')
         await runner.setup()
         self._runners.append(runner)
         await web.TCPSite(runner, self.config.host, port).start()

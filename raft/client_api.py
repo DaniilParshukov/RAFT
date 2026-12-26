@@ -15,12 +15,14 @@
 недоступен для чтения или сменился по дороге), 503 leader_not_ready — новый лидер ещё не
 применил записи прошлых термов, 503 apply_timeout — исход неизвестен.
 
-Запрос можно слать на любую ноду: фолловер пересылает его лидеру на RPC-порт (тот же путь
-с префиксом FORWARD_PREFIX) и отдаёт ответ лидера как есть.
+Запрос можно слать на любую ноду: фолловер отвечает 307 с Location на тот же путь у лидера
+(клиент повторяет метод и тело сам); лидер неизвестен -> 503 leader_unknown.
 """
 import ipaddress
 import json
+import logging
 import math
+import time
 from typing import Any, Callable, Optional
 
 from aiohttp import web
@@ -28,9 +30,14 @@ from yarl import URL
 
 from . import kv
 from .node import NotLeaderError
+from .rpc_server import LARGE_BODY, MAX_RPC_SIZE, read_body
 
-# FORWARD_PREFIX = "/raft/client"  # пересылка лидеру не используется: отвечаем 307
+log = logging.getLogger(__name__)
+
 MAX_TTL = 86400.0
+MAX_BODY_SIZE = 32 * 1024 * 1024  # тело клиентского запроса
+# На столько байт тела ожидание коммита продлевается на секунду: крупной записи нужно время дойти
+COMMIT_BYTES_PER_SECOND = 256 * 1024
 
 # Отказы машины состояний -> HTTP-статус
 _RESULT_STATUS = {
@@ -43,7 +50,8 @@ _RESULT_STATUS = {
 
 
 def build_client_app(node) -> web.Application:
-    app = web.Application()
+    # Приложение может обслуживать и RPC (общий порт), клиентские тела ограничивает _read_body
+    app = web.Application(client_max_size=MAX_RPC_SIZE)
     _add_command_routes(app, node)
 
     async def status(request: web.Request) -> web.Response:
@@ -72,13 +80,6 @@ def build_client_app(node) -> web.Application:
     return app
 
 
-# Пересылка лидеру не используется (отвечаем 307). Маршруты на RPC-порту лидера, куда фолловер
-# пересылал запросы; дальше они не пересылались - без циклов.
-# def add_forwarded_routes(app: web.Application, node) -> None:
-#     """Маршруты для запросов, пересланных фолловером. Дальше не пересылаются - без циклов."""
-#     _add_command_routes(app, node, prefix=FORWARD_PREFIX, forward=False)
-
-
 def _add_command_routes(app: web.Application, node, prefix: str = "") -> None:
     h = _Handlers(node)
     app.router.add_get(f"{prefix}/query", h.get_query)
@@ -92,7 +93,7 @@ def leader_location(config, leader_id: Optional[str], request: web.Request) -> O
     """URL того же запроса (путь и query) на клиентском API лидера, None - адрес неизвестен.
 
     Адрес API лидера: явный из config.peer_api_urls, иначе хост из PEERS и порт + 1000 (как
-    API_PORT по умолчанию). Если в PEERS loopback (все ноды на одной машине), берём хост,
+    API_PORT по умолчанию) или тот же порт, если у нас самих API и RPC на одном порту. Если в PEERS loopback (все ноды на одной машине), берём хост,
     по которому клиент пришёл к нам: 127.0.0.1 в Location увёл бы удалённого клиента к себе.
     """
     if leader_id is None:
@@ -107,7 +108,8 @@ def leader_location(config, leader_id: Optional[str], request: web.Request) -> O
         rpc = URL(rpc_url)
         if rpc.port is None:
             return None
-        base = rpc.with_port(rpc.port + 1000)
+        shared_port = config.api_port == config.port
+        base = rpc if shared_port else rpc.with_port(rpc.port + 1000)
         if _is_loopback(rpc.host) and request.url.host and not _is_loopback(request.url.host):
             base = base.with_host(request.url.host)
     # Путь и query переносим как пришли, без перекодирования
@@ -213,8 +215,13 @@ class _Handlers:
             return await self._not_leader(e, request)
 
         try:
-            committed = await self.node.wait_for_commit(index, term, self.timeout)
+            size, started = len(await request.read()), time.monotonic()
+            committed = await self.node.wait_for_commit(index, term, self.timeout + size / COMMIT_BYTES_PER_SECOND)
+            if size >= LARGE_BODY:
+                log.info("NET large entry #%d: %d bytes, %s in %.2fs", index, size,
+                         "committed" if committed else "lost", time.monotonic() - started)
         except TimeoutError:
+            log.warning("NET entry #%d: %d bytes, not committed in %.2fs", index, size, time.monotonic() - started)
             return _error(503, "apply_timeout")  # запись может закоммититься позже
         finally:
             result = self.node.take_result(index)
@@ -233,26 +240,6 @@ class _Handlers:
         if location is None:
             return _error(503, "leader_unknown")
         return web.Response(status=307, headers={"Location": location})
-
-    # Пересылка запроса лидеру вместо 307 - не используется.
-    # async def _not_leader(self, e: NotLeaderError, request: web.Request, **request_kwargs) -> web.Response:
-    #     if not self.forward:
-    #         return _error(503, "leader_unknown")  # лидер сменился по дороге, запрос не принят
-    #     leader_url = self.node.config.peers.get(e.leader_id) if e.leader_id else None
-    #     if leader_url is None:
-    #         return _error(503, "leader_unknown")
-    #
-    #     result = await self.node.rpc_client.forward(
-    #         request.method, f"{leader_url}{FORWARD_PREFIX}{request.path}",
-    #         # Запас сверх ожидания на лидере, чтобы получить его ответ, а не свой обрыв
-    #         timeout=2 * self.timeout + 1.0,
-    #         **request_kwargs,
-    #     )
-    #     if result is None:
-    #         # Для записи не знаем, дошла ли она до лидера, поэтому исход неизвестен
-    #         return _error(503, "leader_unknown" if request.method == "GET" else "apply_timeout")
-    #     status, response_body = result
-    #     return web.json_response(response_body, status=status)
 
 
 # ---------- Валидация (ошибки в формате FastAPI/pydantic) ----------
@@ -294,6 +281,8 @@ RELEASE_FIELDS = {"key": _string(1), "owner_id": _string(1)}
 
 
 async def _read_body(request: web.Request, fields: dict[str, Check]) -> tuple[Any, Optional[web.Response]]:
+    if len(await read_body(request)) > MAX_BODY_SIZE:
+        return None, _error(413, "body_too_large")
     try:
         body = await request.json()
     except (json.JSONDecodeError, UnicodeDecodeError):

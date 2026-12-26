@@ -20,7 +20,7 @@ class StubNode:
     def __init__(self):
         self.calls = []
         self.config = SimpleNamespace(commit_timeout=1.0, peers={"n2": "http://127.0.0.1:8002"},
-                                      peer_api_urls={})
+                                      peer_api_urls={}, port=8001, api_port=9001)
         self.leader = True
         self.leader_id = "n2"
         self.commit_result = True  # True / False / TimeoutError
@@ -175,7 +175,7 @@ async def test_post_query_waits_for_commit(client_for):
 
     assert resp.status == 200
     assert await resp.json() == {"leader_log_index": 7}
-    assert node.calls == [("command", {"key": "x", "value": {"a": 1}}), ("wait", 7, 3, 1.0),
+    assert node.calls == [("command", {"key": "x", "value": {"a": 1}}), ("wait", 7, 3, pytest.approx(1.0, abs=0.01)),
                           ("take_result", 7)]
 
 
@@ -340,11 +340,20 @@ def _request_to(url: str) -> web.Request:
     ({}, {}, "http://127.0.0.1:9001/query", None),
 ])
 async def test_leader_location(peers, api, request_url, expected):
-    config = SimpleNamespace(peers=peers, peer_api_urls=api)
+    config = SimpleNamespace(peers=peers, peer_api_urls=api, port=8001, api_port=9001)
     leader_id = None if request_url is None else "n2"
     request = _request_to(request_url or "http://127.0.0.1:9001/query")
 
     assert leader_location(config, leader_id, request) == expected
+
+
+async def test_leader_location_with_shared_port():
+    """API и RPC на одном порту: порт лидера берётся из PEERS без сдвига."""
+    config = SimpleNamespace(peers={"n2": "http://127.0.0.1:8002"}, peer_api_urls={}, port=8001, api_port=8001)
+
+    location = leader_location(config, "n2", _request_to("http://192.168.1.5:8001/lock"))
+
+    assert location == "http://192.168.1.5:8002/lock"
 
 
 # ---------- CAS и аренды ----------
@@ -484,6 +493,9 @@ async def peer(client_for):
     async def ok(request):
         return web.json_response({"echo": await request.json()})
 
+    async def size(request):
+        return web.json_response({"wire": request.content_length, "command": (await request.json())["command"]})
+
     async def fail(request):
         return web.Response(status=500)
 
@@ -493,6 +505,7 @@ async def peer(client_for):
 
     app.router.add_post("/raft/request_vote", ok)
     app.router.add_post("/raft/append_entries", ok)
+    app.router.add_post("/size/raft/append_entries", size)
     app.router.add_post("/fail/raft/request_vote", fail)
     app.router.add_post("/slow/raft/request_vote", slow)
 
@@ -528,3 +541,55 @@ async def test_rpc_client_connection_refused_returns_none(rpc_client):
     (port,) = free_ports(1)  # порт свободен -> никто не слушает
 
     assert await rpc_client.request_vote(f"http://127.0.0.1:{port}", {"term": 1}) is None
+
+
+@pytest.mark.parametrize("size, status", [(10 * 1024 * 1024, 200), (32 * 1024 * 1024, 413)])
+async def test_body_size_limit(client_for, size, status):
+    client = await client_for(build_client_app(StubNode()))
+
+    resp = await client.post("/query", json={"key": "k", "value": "x" * size})
+
+    assert resp.status == status
+
+
+async def test_rpc_client_compresses_large_payload(rpc_client, peer):
+    command = "abcdefgh" * 25_000
+
+    resp = await rpc_client.append_entries(f"{peer}/size", {"command": command})
+
+    assert resp["command"] == command  # сервер распаковал сам
+    assert resp["wire"] < len(command) / 10
+
+
+async def test_large_write_waits_longer_for_commit(client_for):
+    node = StubNode()
+    client = await client_for(build_client_app(node))
+
+    await client.post("/query", json={"key": "k", "value": "x" * 1024 * 1024})
+
+    timeout = next(c[3] for c in node.calls if c[0] == "wait")
+    assert timeout == pytest.approx(1.0 + 4.0, abs=0.1)
+
+
+@pytest.mark.parametrize("lifetime, refreshed", [(None, False), (0.05, True)])
+async def test_rpc_client_connection_lifetime(client_for, lifetime, refreshed):
+    connections = []
+
+    async def handler(request):
+        connections.append(request.transport.get_extra_info("peername"))
+        return web.json_response({})
+
+    app = web.Application()
+    app.router.add_post("/raft/append_entries", handler)
+    url = str((await client_for(app)).make_url("")).rstrip("/")
+    client = RpcClient(timeout=1.0, connection_lifetime=lifetime)
+    await client.start()
+    try:
+        for _ in range(8):
+            assert await client.append_entries(url, {}) == {}
+            await asyncio.sleep(0.02)
+    finally:
+        await client.stop()
+
+    assert (len(set(connections)) > 1) is refreshed
+    assert len(set(connections)) < len(connections)  # не новое соединение на каждый запрос

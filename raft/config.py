@@ -14,13 +14,19 @@ class Config:
     election_timeout_max: float = 0.800
     heartbeat_interval: float = 0.050
     rpc_timeout: float = 0.100
+    # Раз в сколько секунд обновлять соединение с пиром (None - держать открытым). Toxiproxy учитывает
+    # байты при закрытии соединения: вечное соединение выглядит для него как отсутствие трафика
+    rpc_connection_lifetime: Optional[float] = None
 
     # Сколько записей лидер шлёт пиру в одном AppendEntries
     max_entries_per_rpc: int = 64
+    # И сколько байт: одна запись крупнее этого предела уходит отдельным запросом
+    max_bytes_per_rpc: int = 1024 * 1024
     # Сколько клиентский запрос ждёт коммита записи (или подтверждения лидерства при чтении), прежде чем ответить 504
     commit_timeout: float = 2.0
 
-    # Порт клиентского REST API (query/log/status); по умолчанию port + 1000
+    # Порт клиентского REST API (query/log/status); по умолчанию port + 1000.
+    # Равен port - RPC и клиентский API работают на одном порту
     api_port: Optional[int] = None
     # Адреса клиентского API пиров для Location в 307: {node_id: "http://host:port"}.
     # Не задан - хост из peers и порт + 1000 (см. client_api.leader_location)
@@ -37,6 +43,11 @@ class Config:
         port = int(os.environ["PORT"])
         api_port_raw = os.environ.get("API_PORT")
         api_port = int(api_port_raw) if api_port_raw else None
+        # Таймауты Raft в секундах: на сети с задержками (прокси, Wi-Fi) значения по умолчанию малы
+        timings = {name: float(os.environ[name.upper()])
+                   for name in ("election_timeout_min", "election_timeout_max", "heartbeat_interval", "rpc_timeout",
+                                "rpc_connection_lifetime")
+                   if os.environ.get(name.upper())}
 
         return cls(
             node_id=node_id,
@@ -45,6 +56,7 @@ class Config:
             peers=parse_peers(os.environ.get("PEERS", "")),
             api_port=api_port,
             peer_api_urls=parse_peers(os.environ.get("PEER_API", "")),
+            **timings,
         )
 
 

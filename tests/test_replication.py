@@ -342,3 +342,55 @@ async def test_restarted_node_gets_full_log(local_cluster):
 
     await cluster.wait_converged()
     assert commands(restarted) == list(range(5))
+
+
+async def test_heartbeats_continue_during_large_transfer(make_node):
+    """Пока крупная запись передаётся по медленной сети, фолловер продолжает слышать лидера."""
+    node = make_node(heartbeat_interval=0.02)
+    release = asyncio.Event()
+    heartbeats = []
+
+    async def slow_for_large(peer_url, payload):
+        if any(isinstance(e["command"], str) for e in payload["entries"]):
+            await release.wait()
+        elif not release.is_set() and node.log.last_index == 2:
+            heartbeats.append(payload)
+        return {"term": payload["term"], "success": True}
+
+    node.rpc_client.append_handler = slow_for_large
+    await become_leader(node)
+    await wait_until(lambda: node.commit_index == 1)
+    await node.append_command("x" * 200_000)
+
+    await wait_until(lambda: len(heartbeats) >= 6)
+    assert node.commit_index == 1  # heartbeat'ы не подтверждают саму запись
+    assert all(h["entries"] == [] for h in heartbeats)
+
+    release.set()
+    await wait_until(lambda: node.commit_index == 2)
+
+
+async def test_large_transfer_is_aborted_when_peer_disappears(make_node, monkeypatch):
+    """Пир пропал посреди передачи - она прерывается и после возвращения пира начинается заново."""
+    monkeypatch.setattr("raft.node.TRANSFER_SILENCE", 0.1)
+    node = make_node(heartbeat_interval=0.02)
+    alive = True
+
+    async def peer(peer_url, payload):
+        if alive:
+            return {"term": payload["term"], "success": True}
+        if payload["entries"]:
+            await asyncio.sleep(60)  # соединение зависло
+        return None
+
+    node.rpc_client.append_handler = peer
+    await become_leader(node)
+    await wait_until(lambda: node.commit_index == 1)
+    alive = False
+    await node.append_command("x" * 200_000)
+    await asyncio.sleep(0.05)
+    assert node.commit_index == 1
+
+    alive = True
+    node.rpc_client.append_handler = lambda url, p: peer(url, p) if p["entries"] else None  # heartbeat'ы молчат
+    await wait_until(lambda: node.commit_index == 2)

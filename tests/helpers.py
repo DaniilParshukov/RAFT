@@ -25,7 +25,7 @@ class FakeRpcClient:
         self.vote_calls.append((peer_url, payload))
         return await _resolve(self.vote_handler(peer_url, payload))
 
-    async def append_entries(self, peer_url: str, payload: dict) -> Optional[dict]:
+    async def append_entries(self, peer_url: str, payload: dict, timeout: Optional[float] = None) -> Optional[dict]:
         self.append_calls.append((peer_url, payload))
         return await _resolve(self.append_handler(peer_url, payload))
 
@@ -108,7 +108,7 @@ class _LocalRpcClient:
     async def request_vote(self, peer_url: str, payload: dict) -> Optional[dict]:
         return await self._network.call(self._node_id, peer_url, "handle_request_vote", payload)
 
-    async def append_entries(self, peer_url: str, payload: dict) -> Optional[dict]:
+    async def append_entries(self, peer_url: str, payload: dict, timeout: Optional[float] = None) -> Optional[dict]:
         return await self._network.call(self._node_id, peer_url, "handle_append_entries", payload)
 
 

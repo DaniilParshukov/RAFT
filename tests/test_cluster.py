@@ -22,11 +22,11 @@ FAST_TIMINGS = dict(
 
 
 class Cluster:
-    def __init__(self, size: int):
+    def __init__(self, size: int, shared_port: bool = False):
         ports = free_ports(size * 2)
         self.ids = [f"node{i + 1}" for i in range(size)]
         self.rpc_ports = dict(zip(self.ids, ports[:size]))
-        self.api_ports = dict(zip(self.ids, ports[size:]))
+        self.api_ports = self.rpc_ports if shared_port else dict(zip(self.ids, ports[size:]))
         self.servers: dict[str, NodeServer] = {}
 
     def config(self, node_id: str) -> Config:
@@ -84,8 +84,8 @@ class Cluster:
 async def cluster_of():
     clusters = []
 
-    async def factory(size: int) -> Cluster:
-        cluster = Cluster(size)
+    async def factory(size: int, shared_port: bool = False) -> Cluster:
+        cluster = Cluster(size, shared_port)
         clusters.append(cluster)
         await cluster.start_all()
         return cluster
@@ -413,3 +413,42 @@ async def test_lease_survives_leader_failure(cluster_of):
         while not await acquired():
             assert loop.time() < deadline, "аренда так и не освободилась"
             await asyncio.sleep(0.1)
+
+
+# ---------- RPC и клиентский API на одном порту ----------
+
+async def test_shared_port_serves_rpc_and_client_api(cluster_of, caplog):
+    caplog.set_level("INFO", logger="aiohttp.access")
+    cluster = await cluster_of(3, shared_port=True)
+    leader = await cluster.wait_for_leader()
+    follower = next(n for n in cluster.nodes() if n is not leader)
+
+    async with aiohttp.ClientSession() as session:
+        async with session.post(api_url(cluster, follower.id, "/query"), json={"key": "k", "value": 1},
+                                allow_redirects=False) as resp:
+            assert resp.status == 307
+            assert resp.headers["Location"] == api_url(cluster, leader.id, "/query")
+        await put(session, cluster, follower.id, "k", 1)
+
+        await cluster.kill(leader.id)
+        await cluster.wait_for_leader()
+        async with session.get(api_url(cluster, follower.id, "/query"), params={"key": "k"}) as resp:
+            assert resp.status == 200
+            assert await resp.json() == {"key": "k", "value": 1}
+
+    messages = [r.getMessage() for r in caplog.records if r.name == "aiohttp.access"]
+    assert any("/query" in m for m in messages)
+    assert not any("/raft/" in m for m in messages)  # heartbeat'ы не засоряют лог
+
+
+@pytest.mark.parametrize("shared_port", [False, True])
+async def test_large_values_are_replicated(cluster_of, shared_port):
+    cluster = await cluster_of(3, shared_port=shared_port)
+    leader = await cluster.wait_for_leader()
+    values = {f"k{i}": "я" * (1024 * 1024 // 2) for i in range(3)}  # по 1 МиБ в UTF-8
+
+    async with aiohttp.ClientSession() as session:
+        for key, value in values.items():
+            await put(session, cluster, leader.id, key, value)
+
+    await wait_until(lambda: all(s.store.snapshot() == values for s in cluster.servers.values()), timeout=10)

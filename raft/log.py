@@ -1,4 +1,6 @@
+import json
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Any, Optional
 
 
@@ -6,6 +8,11 @@ from typing import Any, Optional
 class LogEntry:
     term: int
     command: Any  # любое JSON-значение; None служебная no-op запись лидера
+
+    @cached_property
+    def size(self) -> int:
+        """Примерный размер команды в AppendEntries, байт."""
+        return len(json.dumps(self.command))
 
     def to_dict(self) -> dict:
         return {"term": self.term, "command": self.command}
@@ -47,11 +54,19 @@ class RaftLog:
         self._entries.append(entry)
         return len(self._entries)
 
-    def entries_from(self, index: int, limit: Optional[int] = None) -> list[LogEntry]:
-        """Записи начиная с index (включительно)."""
+    def entries_from(self, index: int, limit: Optional[int] = None,
+                     max_bytes: Optional[int] = None) -> list[LogEntry]:
+        """Записи начиная с index (включительно): не больше limit штук и max_bytes байт, но хотя бы одна."""
         start = max(index, 1) - 1
         end = None if limit is None else start + limit
-        return self._entries[start:end]
+        entries = self._entries[start:end]
+        if max_bytes is not None:
+            total = 0
+            for i, entry in enumerate(entries):
+                total += entry.size
+                if i > 0 and total > max_bytes:
+                    return entries[:i]
+        return entries
 
     def matches(self, prev_index: int, prev_term: int) -> bool:
         """Проверка согласованности AppendEntries"""

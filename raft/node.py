@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import random
+import reprlib
 from typing import Any, Optional
 
 from .config import Config
@@ -8,6 +9,17 @@ from .log import LogEntry, RaftLog
 from .state import Role
 
 log = logging.getLogger(__name__)
+
+# Команды в логе печатаются сокращённо: значения бывают по 10 МБ
+_short = reprlib.Repr()
+_short.maxstring = _short.maxother = 200
+
+# С какого размера записей (байт) передачу AppendEntries сопровождают отдельные heartbeat'ы
+LARGE_PAYLOAD = 64 * 1024
+# Сколько секунд без ответа на эти heartbeat'ы, прежде чем считать пира пропавшим и прервать передачу
+# (обычного rpc_timeout мало: в занятом передачей канале ответы запаздывают)
+TRANSFER_SILENCE = 5.0
+MAX_PENDING_HEARTBEATS = 20
 
 # Результат применения записи, которую ждёт клиент, ещё не готов
 _PENDING = object()
@@ -37,6 +49,9 @@ class RaftNode:
         self.votes_received: set[str] = set()
         self.commit_index: int = 0
         self.last_applied: int = 0
+        # Крупные записи шлём одновременно не больше чем стольким пирам, сколько нужно для большинства:
+        # иначе они делят канал, и коммит наступает позже
+        self._large_transfers = asyncio.Semaphore(max(1, self.quorum - 1))
         # Машина состояний: объект с apply(command)
         self.state_machine = state_machine
 
@@ -250,7 +265,7 @@ class RaftNode:
             behind = False
             try:
                 sent_at = loop.time()  # строго до отправки — пир обработает запрос не раньше
-                resp = await self.rpc_client.append_entries(peer_url, payload)
+                resp = await self._send_append_entries(peer_id, peer_url, term, payload)
                 if resp is not None:
                     async with self._lock:
                         behind = await self._handle_append_response_locked(
@@ -261,10 +276,61 @@ class RaftNode:
             if not behind:
                 await self._wait_event(wakeup, self.config.heartbeat_interval)
 
+    async def _send_append_entries(self, peer_id: str, peer_url: str, term: int, payload: dict) -> dict | None:
+        """Отправляет AppendEntries. Пока передаётся крупный пакет, параллельно шлёт пустые heartbeat'ы:
+        фолловер сбрасывает таймер только получив запрос целиком и на медленной сети начал бы выборы.
+        Пир перестал отвечать на heartbeat'ы - передача прерывается (None, как любая ошибка RPC).
+        """
+        next_index = payload["prev_log_index"] + 1
+        size = sum(e.size for e in self.log.entries_from(next_index, len(payload["entries"])))
+        if size < LARGE_PAYLOAD:
+            return await self.rpc_client.append_entries(peer_url, payload)
+
+        loop = asyncio.get_running_loop()
+        last_reply = loop.time()
+
+        async def send_large() -> dict | None:
+            async with self._large_transfers:
+                return await self.rpc_client.append_entries(peer_url, payload)
+
+        async def heartbeat() -> None:
+            nonlocal last_reply
+            sent_at = loop.time()
+            resp = await self.rpc_client.append_entries(peer_url, {**payload, "entries": []},
+                                                        timeout=TRANSFER_SILENCE)
+            if resp is None:
+                return
+            last_reply = loop.time()
+            # Отказ по логу здесь пропускаем: next_index меняет только ответ на основной запрос
+            if resp.get("success") or resp.get("term", 0) > term:
+                async with self._lock:
+                    await self._handle_append_response_locked(
+                        peer_id, term, {**payload, "entries": []}, resp, sent_at)
+
+        transfer = asyncio.create_task(send_large())
+        heartbeats: set[asyncio.Task] = set()
+        try:
+            while True:
+                done, _ = await asyncio.wait({transfer}, timeout=self.config.heartbeat_interval)
+                if done:
+                    return transfer.result()
+                if loop.time() - last_reply >= TRANSFER_SILENCE:
+                    log.warning("NET node %s: %s is silent for %.1fs, large transfer aborted",
+                                self.id, peer_id, loop.time() - last_reply)
+                    return None
+                # Не ждём ответа на предыдущий: один застрявший heartbeat не должен задерживать остальные
+                heartbeats = {t for t in heartbeats if not t.done()}
+                if len(heartbeats) < MAX_PENDING_HEARTBEATS:
+                    heartbeats.add(asyncio.create_task(heartbeat()))
+        finally:
+            for task in (transfer, *heartbeats):
+                task.cancel()
+
     def _append_entries_payload_locked(self, peer_id: str) -> dict:
         next_index = self.next_index[peer_id]
         prev_index = next_index - 1
-        entries = self.log.entries_from(next_index, self.config.max_entries_per_rpc)
+        entries = self.log.entries_from(next_index, self.config.max_entries_per_rpc,
+                                        self.config.max_bytes_per_rpc)
         return {
             "term": self.current_term,
             "leader_id": self.id,
@@ -335,10 +401,11 @@ class RaftNode:
                     result = self.state_machine.apply(entry.command)
                 except Exception:
                     # Применение детерминировано: та же ошибка будет на всех нодах, состояние не разойдётся
-                    log.exception("Node %s failed to apply #%d: %r", self.id, self.last_applied, entry.command)
+                    log.exception("Node %s failed to apply #%d: %s", self.id, self.last_applied, _short.repr(entry.command))
             if self.last_applied in self._results:
                 self._results[self.last_applied] = result  # клиент, ждущий запись, заберёт ответ
-            log.info("Node %s applied #%d (term %d): %r", self.id, self.last_applied, entry.term, entry.command)
+            log.info("Node %s applied #%d (term %d): %s", self.id, self.last_applied, entry.term,
+                     _short.repr(entry.command))
         self._notify_waiters()
 
     def _notify_waiters(self) -> None:

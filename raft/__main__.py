@@ -1,14 +1,17 @@
 import asyncio
 import logging
+import time
 
 from .config import Config
 from .server import NodeServer
 
 
 async def main() -> None:
+    logging.Formatter.converter = time.gmtime  # UTC, как в отчётах стенда
     logging.basicConfig(
         level=logging.INFO,
-        format="[%(levelname)s] %(message)s", #(asctime)s
+        format="%(asctime)s.%(msecs)03dZ [%(levelname)s] %(message)s",
+        datefmt="%H:%M:%S",
     )
     logging.getLogger("aiohttp.access").setLevel(logging.INFO)  # запросы клиентского API
 

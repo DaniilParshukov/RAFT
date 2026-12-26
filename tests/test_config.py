@@ -68,3 +68,17 @@ def test_election_timeout_greater_than_heartbeat_and_rpc_timeout():
     cfg = Config(node_id="n", host="h", port=1, peers={})
     assert cfg.heartbeat_interval + cfg.rpc_timeout < cfg.election_timeout_min
     assert cfg.election_timeout_min < cfg.election_timeout_max
+
+
+def test_from_env_timings(monkeypatch):
+    monkeypatch.setenv("NODE_ID", "node1")
+    monkeypatch.setenv("PORT", "8001")
+    monkeypatch.setenv("RPC_TIMEOUT", "0.5")
+    monkeypatch.setenv("ELECTION_TIMEOUT_MIN", "1.5")
+    monkeypatch.setenv("ELECTION_TIMEOUT_MAX", "3")
+    monkeypatch.delenv("HEARTBEAT_INTERVAL", raising=False)
+
+    cfg = Config.from_env()
+
+    assert (cfg.rpc_timeout, cfg.election_timeout_min, cfg.election_timeout_max) == (0.5, 1.5, 3.0)
+    assert cfg.heartbeat_interval == Config("n", "h", 1, {}).heartbeat_interval
